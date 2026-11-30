@@ -165,6 +165,21 @@ def run(binary, selection_only):
             wait(lambda: (home / "ready").exists(), "Bash did not initialize")
             settle()
             clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            result = home / "multiline"
+            type_text("if true; then")
+            keys("Return")
+            type_text('printf continued > "$HOME/multiline"; fi')
+            keys("Return")
+            wait(result.exists, "Enter did not execute the completed if block")
+            assert result.read_text() == "continued"
+            clip.set_text('printf pasted > "$HOME/paste"\nprintf block >> "$HOME/paste"', -1)
+            keys("ctrl+shift+v")
+            pasted = home / "paste"
+            assert not pasted.exists(), "paste executed before Enter"
+            keys("Return")
+            wait(pasted.exists, "Enter did not submit multiline paste")
+            assert pasted.read_text() == "pastedblock"
+            print("PASS: Enter continues incomplete syntax and submits multiline commands")
             type_text("printf %s > \"$HOME/edit\" abcdef")
             keys("shift+Left", "shift+Left", "shift+Left", "shift+Right")
             keys("ctrl+shift+c")

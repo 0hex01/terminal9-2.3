@@ -22,6 +22,14 @@ bleopt highlight_syntax= highlight_filename= highlight_variable=
 bleopt prompt_eol_mark= exec_errexit_mark= exec_elapsed_mark=
 ble-face auto_complete='fg=244'
 
+# Enter submits a complete buffer; unfinished Bash syntax gets another line.
+for _terminal9_map in emacs vi_imap; do
+    ble-bind -m "$_terminal9_map" -f C-m 'accept-line syntax'
+    ble-bind -m "$_terminal9_map" -f RET 'accept-line syntax'
+done
+unset _terminal9_map
+bleopt keymap_emacs_mode_string_multiline=
+
 # These completion hooks are from the bundled ble.sh release.
 ble-import lib/core-complete
 _ble_complete_auto_source=(history)
