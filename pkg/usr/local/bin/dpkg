@@ -1,0 +1,14 @@
+#!/bin/sh
+# terminal9 shell helper: word-wrap descriptions + red package names in dpkg -l output.
+case "$1" in
+    -l|--list)
+        if [ -t 1 ]; then
+            w=$(stty size 2>/dev/null | awk '{print $2}')
+            COLUMNS=1000 /usr/bin/dpkg "$@" | fold -s -w "${w:-80}" \
+                | sed -E 's/^([a-z]{2})  ([^ ]+)/\1  \x1b[31m\2\x1b[0m/'
+        else
+            exec /usr/bin/dpkg "$@"
+        fi
+        ;;
+    *) exec /usr/bin/dpkg "$@" ;;
+esac

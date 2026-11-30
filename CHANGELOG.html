@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terminal9 changelog</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f8f5;--paper:#fff;--text:#18251e;--muted:#4b6051;--line:#d2ded5;--accent:#225f40}
+@media(prefers-color-scheme:dark){:root{--bg:#121b16;--paper:#1b2720;--text:#e8f1eb;--muted:#b3c5b9;--line:#3a4e41;--accent:#9be2ba}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:1rem/1.6 system-ui,sans-serif}
+main{max-width:52rem;margin:auto;padding:clamp(1rem,5vw,4rem) clamp(1rem,4vw,2rem)}
+header{border-top:.25rem solid var(--accent);padding-top:1.2rem}
+h1,h2,h3{line-height:1.2}
+h1{font-size:clamp(2rem,6vw,3.2rem);letter-spacing:-.035em;margin:0 0 .65rem}
+h2{margin:0 0 .8rem;font-size:1.45rem}
+h3{margin:1.4rem 0 .45rem;font-size:1.09rem}
+p,figure,ul,ol{margin:0 0 .9rem}
+.lead,figcaption{color:var(--muted)}
+.lead{font-size:1.1rem;max-width:65ch}
+nav{display:flex;flex-wrap:wrap;gap:.4rem 1.1rem}
+a{color:var(--accent);text-underline-offset:.18em}
+a:focus-visible{outline:2px solid var(--accent);outline-offset:.18em}
+section{border-top:1px solid var(--line);margin-top:2rem;padding-top:1.35rem}
+ul,ol{padding-inline-start:1.45rem}
+li+li{margin-top:.38rem}
+code,kbd{font-family:ui-monospace,"Liberation Mono",monospace}
+kbd{font-size:.89em;border:1px solid var(--line);border-radius:.2rem;padding:.1em .27em;background:var(--paper);white-space:nowrap}
+pre{overflow:auto;margin:.65rem 0 .9rem;padding:.85rem 1rem;background:#192620;color:#f1f7f2;border-radius:.42rem;font-size:.94rem}
+.suggestion{color:#a3b2a8}
+figcaption{font-size:.91rem}
+table{width:100%;border-collapse:collapse;background:var(--paper);margin-bottom:.85rem}
+th,td{padding:.47rem .65rem;text-align:start;vertical-align:top;border-bottom:1px solid var(--line)}
+thead th{color:var(--accent)}
+@media print{nav{display:none}main{padding:0}pre{background:#fff;color:#111;border:1px solid #aaa;white-space:pre-wrap}.suggestion{color:#555}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Terminal9 changelog</h1>
+  <p class="lead">Terminal9 2.0 adds automatic Bash history suggestions and lets you accept one suggested character at a time.</p>
+</header>
+<section>
+  <h2>2.0</h2>
+  <h3>Command history suggestions</h3>
+  <ul>
+    <li>Typing a matching prefix at the Bash prompt shows the command’s remaining text in gray. Suggestions use the history you browse with <kbd>Up Arrow</kbd>.</li>
+    <li>Typing a matching character keeps the remaining suggestion. Each differing character refreshes the suggestion from the full typed prefix before the line redraws, even within a word. The gray text clears when no history entry can complete the new prefix.</li>
+    <li>While you type the command name immediately after <code>sudo</code>, history suggestions prefer commands found on your <code>PATH</code>. This lets <code>sudo a</code> suggest <code>sudo apt</code> when a newer entry contains an unavailable command.</li>
+    <li>Each press of <kbd>Right Arrow</kbd> accepts one character. That character switches to the normal input color and the remaining suggestion stays gray.</li>
+    <li><kbd>Enter</kbd> runs the typed and accepted text. <kbd>Up Arrow</kbd> recalls a history entry and <kbd>Tab</kbd> remains available for ordinary shell completion.</li>
+  </ul>
+  <h3>Bash startup and packaging</h3>
+  <ul>
+    <li>New Bash panes load their usual <code>~/.bashrc</code> before Terminal9 initializes the bundled <code>ble.sh</code> editor. If <code>~/.bashrc</code> already loads <code>ble.sh</code>, that configuration takes precedence.</li>
+    <li>The bundled editor starts without initialization messages, character-width probe text, or editor status labels above the Bash prompt.</li>
+    <li>The Debian package includes the Bash startup script, the pinned editor release, and its license. The <code>make package</code> target builds <code>terminal9_2.0_amd64.deb</code>.</li>
+    <li><strong>Help → Shortcuts</strong> lists the new Right Arrow action. <strong>Help → About</strong> and the package metadata report version 2.0.</li>
+  </ul>
+  <p>Upstream release notes for the bundled editor are available on GitHub. <a href="https://github.com/akinomyoga/ble.sh/releases/tag/v0.4.0-devel3" target="_blank" rel="noopener noreferrer">ble.sh v0.4.0-devel3</a></p>
+</section>
+</main>
+</body>
+</html>

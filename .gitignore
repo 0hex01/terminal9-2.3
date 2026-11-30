@@ -1,0 +1,10 @@
+# Local builds and Debian package staging
+/terminal9
+/shell/blesh/
+/pkg/usr/bin/terminal9
+/pkg/usr/share/terminal9/
+/terminal9_*.deb
+!/terminal9_2.0_amd64.deb
+
+# Office editor lock files
+.~lock.*#

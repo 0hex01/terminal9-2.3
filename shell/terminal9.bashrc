@@ -1,0 +1,46 @@
+# Terminal9 loads this only for interactive Bash panes.
+[[ $- == *i* ]] || return
+if [[ -r ~/.bashrc ]]; then
+    source ~/.bashrc
+fi
+
+# Respect a line editor already initialized by the user's Bash configuration.
+declare -F ble-attach >/dev/null && return
+
+# Bundled release: https://github.com/akinomyoga/ble.sh/releases/tag/v0.4.0-devel3
+_terminal9_editor="${BASH_SOURCE[0]%/*}/blesh/ble.sh"
+if [[ -r $_terminal9_editor ]]; then
+    # Use VTE's narrow ambiguous characters and the bundled editor's Unicode table.
+    source "$_terminal9_editor" --attach=none --norc \
+        -o char_width_mode=west -o char_width_version=15.0
+fi
+unset _terminal9_editor
+declare -F ble-attach >/dev/null || return
+
+bleopt complete_auto_complete=1 complete_auto_history=1 complete_auto_menu=0
+bleopt highlight_syntax= highlight_filename= highlight_variable=
+bleopt prompt_eol_mark= exec_errexit_mark= exec_elapsed_mark=
+ble-face auto_complete='fg=244'
+
+# These completion hooks are from the bundled ble.sh release.
+ble-import lib/core-complete
+_ble_complete_auto_source=(history)
+
+# ble.sh displays the suggestion as a region after the cursor. Moving the
+# cursor one character narrows that region and commits the character before it.
+function ble/widget/terminal9/accept-history-character {
+    if [[ $_ble_complete_ac_type != h ]] || ((_ble_edit_mark != ${#_ble_edit_str})); then
+        ble/widget/auto_complete/cancel-default
+    elif ((_ble_edit_ind + 1 < _ble_edit_mark)); then
+        ((_ble_edit_ind += 1))
+    else
+        ble/widget/auto_complete/insert
+    fi
+}
+
+ble-bind -m auto_complete -f right terminal9/accept-history-character
+for _terminal9_key in C-f C-e end M-f M-right S-RET S-C-m C-j C-RET; do
+    ble-bind -m auto_complete -f "$_terminal9_key" auto_complete/cancel-default
+done
+unset _terminal9_key
+ble-attach

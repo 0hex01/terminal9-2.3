@@ -1,0 +1,4 @@
+#!/bin/sh
+# word-wrap stdin at terminal width, breaking on spaces:  cmd | wrap
+w=$(stty size 2>/dev/null | awk '{print $2}')
+exec fold -s -w "${w:-80}"

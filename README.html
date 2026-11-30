@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terminal9 2.0 README</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f8f5;--paper:#fff;--text:#18251e;--muted:#4b6051;--line:#d2ded5;--accent:#225f40}
+@media(prefers-color-scheme:dark){:root{--bg:#121b16;--paper:#1b2720;--text:#e8f1eb;--muted:#b3c5b9;--line:#3a4e41;--accent:#9be2ba}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:1rem/1.6 system-ui,sans-serif}
+main{max-width:52rem;margin:auto;padding:clamp(1rem,5vw,4rem) clamp(1rem,4vw,2rem)}
+header{border-top:.25rem solid var(--accent);padding-top:1.2rem}
+h1,h2,h3{line-height:1.2}
+h1{font-size:clamp(2rem,6vw,3.2rem);letter-spacing:-.035em;margin:0 0 .65rem}
+h2{margin:0 0 .8rem;font-size:1.45rem}
+h3{margin:1.4rem 0 .45rem;font-size:1.09rem}
+p,figure,ul,ol{margin:0 0 .9rem}
+.lead,figcaption{color:var(--muted)}
+.lead{font-size:1.1rem;max-width:65ch}
+nav{display:flex;flex-wrap:wrap;gap:.4rem 1.1rem}
+a{color:var(--accent);text-underline-offset:.18em}
+a:focus-visible{outline:2px solid var(--accent);outline-offset:.18em}
+section{border-top:1px solid var(--line);margin-top:2rem;padding-top:1.35rem}
+ul,ol{padding-inline-start:1.45rem}
+li+li{margin-top:.38rem}
+code,kbd{font-family:ui-monospace,"Liberation Mono",monospace}
+kbd{font-size:.89em;border:1px solid var(--line);border-radius:.2rem;padding:.1em .27em;background:var(--paper);white-space:nowrap}
+pre{overflow:auto;margin:.65rem 0 .9rem;padding:.85rem 1rem;background:#192620;color:#f1f7f2;border-radius:.42rem;font-size:.94rem}
+.suggestion{color:#a3b2a8}
+figcaption{font-size:.91rem}
+table{width:100%;border-collapse:collapse;background:var(--paper);margin-bottom:.85rem}
+th,td{padding:.47rem .65rem;text-align:start;vertical-align:top;border-bottom:1px solid var(--line)}
+thead th{color:var(--accent)}
+@media print{nav{display:none}main{padding:0}pre{background:#fff;color:#111;border:1px solid #aaa;white-space:pre-wrap}.suggestion{color:#555}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Terminal9 2.0 README</h1>
+  <p class="lead">Terminal9 is a Linux terminal emulator built in C++ with GTK 3 and VTE. It supports tabs, nested split panes, scrollback, and suggestions from your Bash command history.</p>
+  <nav aria-label="On this page">
+    <a href="#start">Get started</a>
+    <a href="#history">Bash history</a>
+    <a href="#shortcuts">Shortcuts</a>
+    <a href="#properties">Properties</a>
+    <a href="#build">Build from source</a>
+  </nav>
+</header>
+<section id="start">
+  <h2>Get started</h2>
+  <p>On a Debian-based amd64 system, open a terminal in the directory containing the package and run:</p>
+  <pre><code>sudo apt install ./terminal9_2.0_amd64.deb</code></pre>
+  <p>Launch <strong>terminal9</strong> from the application menu or run <code>terminal9</code> from another terminal. Each new pane starts your configured shell in your home directory. Terminal9 uses Bash when <code>SHELL</code> is unset or empty.</p>
+  <p>Use the <strong>File</strong> menu to open a tab or window, split the workspace, or close the current pane. Right-click inside the terminal for copy, paste, and common layout actions.</p>
+</section>
+<section id="history">
+  <h2>Complete a command from Bash history</h2>
+  <ol>
+    <li>Run <code>echo release ready</code> once to put it in Bash history.</li>
+    <li>At the next prompt, type <code>echo rel</code>. The matching history suffix appears in gray.</li>
+    <li>Press <kbd>Right Arrow</kbd> once to accept <code>e</code>. Each further press accepts one more character.</li>
+    <li>Press <kbd>Enter</kbd> to run the typed and accepted text. Bash discards any remaining gray text.</li>
+  </ol>
+  <figure>
+    <pre><code>$ echo rel<span class="suggestion">ease ready</span></code></pre>
+    <figcaption>The gray suggestion is <code>ease ready</code>.</figcaption>
+  </figure>
+  <p>Typing the next gray character accepts it and keeps the remaining suggestion. As soon as you type a different character, Terminal9 searches Bash history again using everything you have typed so far. The gray text changes to match the new prefix or disappears when no history entry can complete it. While you type the command name immediately after <code>sudo</code>, Terminal9 prefers history entries whose command is on your <code>PATH</code>.</p>
+  <p><kbd>Up Arrow</kbd> recalls previous commands. <kbd>Tab</kbd> completes items such as filenames. Terminal9 reads your usual <code>~/.bashrc</code> first. If it already loads <code>ble.sh</code>, that configuration takes precedence.</p>
+</section>
+<section id="shortcuts">
+  <h2>Keyboard shortcuts</h2>
+  <table aria-label="Common Terminal9 shortcuts">
+    <thead><tr><th scope="col">Action</th><th scope="col">Shortcut</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">New tab</th><td><kbd>Ctrl+Shift+T</kbd></td></tr>
+      <tr><th scope="row">New window</th><td><kbd>Ctrl+Alt+N</kbd></td></tr>
+      <tr><th scope="row">Split side by side</th><td><kbd>Ctrl+Shift+O</kbd></td></tr>
+      <tr><th scope="row">Split top and bottom</th><td><kbd>Ctrl+Shift+E</kbd></td></tr>
+      <tr><th scope="row">Switch pane focus</th><td><kbd>Alt+Arrow</kbd></td></tr>
+      <tr><th scope="row">Close pane or tab</th><td><kbd>Ctrl+Shift+W</kbd></td></tr>
+      <tr><th scope="row">Quit window</th><td><kbd>Ctrl+Shift+Q</kbd></td></tr>
+      <tr><th scope="row">Select text</th><td><kbd>Shift+Arrow</kbd></td></tr>
+      <tr><th scope="row">Copy or paste</th><td><kbd>Ctrl+Shift+C</kbd> / <kbd>Ctrl+Shift+V</kbd></td></tr>
+      <tr><th scope="row">Zoom in, out, or reset</th><td><kbd>Ctrl++</kbd> / <kbd>Ctrl+-</kbd> / <kbd>Ctrl+0</kbd></td></tr>
+      <tr><th scope="row">Preferences</th><td><kbd>Ctrl+Shift+P</kbd></td></tr>
+      <tr><th scope="row">Toggle fullscreen</th><td><kbd>F11</kbd></td></tr>
+    </tbody>
+  </table>
+  <p>Open <strong>Help → Shortcuts</strong> for the full in-app list.</p>
+</section>
+<section id="properties">
+  <h2>Terminal properties</h2>
+  <ul>
+    <li><strong>Output.</strong> Each pane has up to 10,000 lines of scrollback. Long lines wrap at the pane edge and reflow when the pane is resized.</li>
+    <li><strong>Appearance.</strong> The default font is Monospace 10. Use <strong>Edit → Preferences</strong> to set the text color, background color, or background picture. Use the <strong>View</strong> menu to change the text size.</li>
+    <li><strong>Reset.</strong> Use the <strong>Terminal</strong> menu to reset the display or reset and clear scrollback.</li>
+    <li><strong>Output helpers.</strong> The Debian package includes <code>wrap</code> for folding piped text at word boundaries and wrappers that format selected interactive <code>apt</code>, <code>apt-cache</code>, and <code>dpkg</code> queries.</li>
+  </ul>
+</section>
+<section id="build">
+  <h2>Build from source</h2>
+  <p>Install a C++ compiler, Make, pkg-config, patch, the GTK 3 and VTE 2.91 development files, and XZ support. Run these commands from the source directory.</p>
+  <pre><code>make
+./terminal9</code></pre>
+  <p>Run <code>make package</code> on Debian to build the amd64 package.</p>
+</section>
+</main>
+</body>
+</html>

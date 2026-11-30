@@ -1,0 +1,234 @@
+--- a/ble.sh
++++ b/ble.sh
+@@ -10038,7 +10038,6 @@
+   if [[ -s $dump && $dump -nt $init ]]; then
+     source "$dump"
+   else
+-    ble/edit/info/immediate-show text 'ble.sh: generating "'"$dump"'"...'
+     source "$init"
+     ble-bind -D | ble/bin/awk '
+       {
+@@ -10057,11 +10056,9 @@
+     _ble_decode_bind_fbinder=$fbinder
+     if ! [[ -s $_ble_decode_bind_fbinder.bind && $_ble_decode_bind_fbinder.bind -nt $init &&
+               -s $_ble_decode_bind_fbinder.unbind && $_ble_decode_bind_fbinder.unbind -nt $init ]]; then
+-      ble/edit/info/immediate-show text  'ble.sh: initializing multichar sequence binders... '
+       ble/decode/cmap/.generate-binder-template >| "$fbinder"
+       binder=ble/decode/cmap/.emit-bindx source "$fbinder" >| "$fbinder.bind"
+       binder=ble/decode/cmap/.emit-bindr source "$fbinder" >| "$fbinder.unbind"
+-      ble/edit/info/immediate-show text  'ble.sh: initializing multichar sequence binders... done'
+     fi
+   fi
+ }
+@@ -25538,6 +25535,7 @@
+   fi
+   ble-edit/content/check-limit
+   ble-edit/exec:"$bleopt_internal_exec_type"/process && return 0
++  ble/function#try ble/complete/auto-complete/before-render
+   ble-edit/bind/.tail
+   return 0
+ }
+--- a/lib/init-term.sh
++++ b/lib/init-term.sh
+@@ -231,6 +231,4 @@
+   ble/util/declare-print-definitions "${varnames[@]}" >| "$_ble_base_cache/term.$TERM"
+ }
+-ble/util/put "ble/term.sh: updating tput cache for TERM=$TERM... " >&2
+ ble/init:term/initialize
+-ble/util/print $'\r'"ble/term.sh: updating tput cache for TERM=$TERM... done" >&2
+ return 0
+--- a/lib/init-bind.sh
++++ b/lib/init-bind.sh
+@@ -27,5 +27,4 @@
+   local fbind1=$_ble_base_cache/decode.bind.$_ble_bash.$bleopt_input_encoding.bind
+   local fbind2=$_ble_base_cache/decode.bind.$_ble_bash.$bleopt_input_encoding.unbind
+-  ble/edit/info/show text "ble.sh: updating binders..."
+   : >| "$fbind1"
+   : >| "$fbind2"
+@@ -109,5 +108,4 @@
+   fi
+   ble/function#try ble/encoding:"$bleopt_input_encoding"/generate-binder
+-  ble/edit/info/immediate-show text "ble.sh: updating binders... done"
+ }
+ ble/init:bind/generate-binder
+--- a/lib/init-cmap.sh
++++ b/lib/init-cmap.sh
+@@ -23,5 +23,4 @@
+ }
+ function ble/init:cmap/initialize {
+-  ble/edit/info/immediate-show text "ble/lib/init-cmap.sh: updating key sequences..."
+   local ret
+   ble-decode-kbd/generate-keycode insert
+@@ -191,5 +190,4 @@
+     ble-decode-kbd/generate-keycode "$keyname"
+   done
+-  ble/edit/info/immediate-show text "ble/lib/init-cmap.sh: updating key sequences... done"
+ }
+ ble/init:cmap/initialize
+--- a/keymap/emacs.sh
++++ b/keymap/emacs.sh
+@@ -198,5 +198,4 @@
+     source "$fname_keymap_cache" && return 0
+   fi
+-  ble/edit/info/immediate-show text "ble.sh: updating cache/keymap.emacs..."
+   {
+     ble/decode/keymap#load isearch dump
+@@ -204,5 +203,4 @@
+     ble/decode/keymap#load emacs   dump
+   } 3>| "$fname_keymap_cache"
+-  ble/edit/info/immediate-show text "ble.sh: updating cache/keymap.emacs... done"
+ }
+ ble-decode/keymap:emacs/initialize
+--- a/keymap/vi.sh
++++ b/keymap/vi.sh
+@@ -6218,5 +6218,4 @@
+     source "$fname_keymap_cache" && return 0
+   fi
+-  ble/edit/info/immediate-show text "ble.sh: updating cache/keymap.vi..."
+   {
+     ble/decode/keymap#load isearch dump
+@@ -6228,5 +6227,4 @@
+     ble/decode/keymap#load vi_cmap dump
+   } 3>| "$fname_keymap_cache"
+-  ble/edit/info/immediate-show text "ble.sh: updating cache/keymap.vi... done"
+ }
+ ble-decode/keymap:vi/initialize
+--- a/keymap/vi_digraph.sh
++++ b/keymap/vi_digraph.sh
+@@ -52,8 +52,6 @@
+     return 0
+   fi
+-  ble/edit/info/immediate-show text "ble.sh: updating cache/keymap.vi_digraph..."
+   : >| "$fname_keymap_cache"
+   ble/decode/keymap#load vi_digraph dump 3>> "$fname_keymap_cache"
+-  ble/edit/info/immediate-show text "ble.sh: updating cache/keymap.vi_digraph... done"
+ }
+ ble-decode/keymap:vi_digraph/initialize
+--- a/lib/core-complete.sh
++++ b/lib/core-complete.sh
+@@ -5756,7 +5756,7 @@
+   if [[ $text != [-0-9#?!]* ]]; then
+     word=${text%%[$wordbreaks]*}
+     command='!'$word ble/util/assign expand 'ble/edit/hist_expanded/.core' &>/dev/null || return 1
+-    if [[ $expand == "$text"* ]]; then
++    if [[ $expand == "$text"?* ]]; then
+       ret=$expand
+       return 0
+     fi
+@@ -5771,7 +5771,7 @@
+     done
+     for frag in "${longest_fragments[@]}"; do
+       command='!?'$frag ble/util/assign expand 'ble/edit/hist_expanded/.core' &>/dev/null || return 1
+-      [[ $expand == "$text"* ]] || continue
++      [[ $expand == "$text"?* ]] || continue
+       ret=$expand
+       return 0
+     done
+@@ -5783,23 +5783,50 @@
+ _ble_complete_ac_history_start=
+ function ble/complete/auto-complete/source:history/.search-heavy {
+   local text=$1
++  ble/history/initialize
+   local count; ble/history/get-count -v count
+   local start=$((count-1))
+   local index=$((count-1))
+-  local needle=$text
++  # Match the literal text plus at least one remaining character.
++  ble/string#escape-for-bash-glob "$text"
++  local needle=$ret'?*'
+   ((start==_ble_complete_ac_history_start)) &&
+-    [[ $needle == "$_ble_complete_ac_history_needle"* ]] &&
++    [[ $text == "$_ble_complete_ac_history_needle"* ]] &&
+     index=$_ble_complete_ac_history_index
+   local isearch_time=0 isearch_ntask=1
+-  local isearch_opts=head
++  local isearch_opts=glob
+   [[ :$comp_type: == *:sync:* ]] || isearch_opts=$isearch_opts:stop_check
+   ble/history/isearch-backward-blockwise "$isearch_opts"; local ext=$?
+   _ble_complete_ac_history_start=$start
+   _ble_complete_ac_history_index=$index
+-  _ble_complete_ac_history_needle=$needle
++  _ble_complete_ac_history_needle=$text
+   ((ext)) && return "$ext"
+   ble/history/get-edited-entry -v ret "$index"
+   return 0
++}
++function ble/complete/auto-complete/source:history/.sudo-target-on-path {
++  local target=${1#sudo}
++  target=${target#"${target%%[![:blank:]]*}"}
++  target=${target%%[[:space:]\;\|\&\<\>]*}
++  [[ $target ]] && builtin type -P -- "$target" >/dev/null 2>&1
++}
++function ble/complete/auto-complete/source:history/.matches-runnable-sudo {
++  [[ $1 == "$sudo_prefix"?* ]] &&
++    ble/complete/auto-complete/source:history/.sudo-target-on-path "$1"
++}
++function ble/complete/auto-complete/source:history/.prefer-runnable-sudo {
++  local sudo_prefix=$1
++  # Apply only while the first command word after sudo is being typed.
++  [[ $sudo_prefix =~ ^sudo[[:blank:]]+[[:alnum:]_./+][[:alnum:]_./+-]*$ ]] || return 1
++  ble/complete/auto-complete/source:history/.sudo-target-on-path "$2" && return 1
++
++  ble/history/initialize
++  local count; ble/history/get-count -v count
++  local start=$((count-1)) index=$((count-1))
++  local needle=ble/complete/auto-complete/source:history/.matches-runnable-sudo
++  local isearch_time=0 isearch_ntask=1
++  ble/history/isearch-backward-blockwise predicate || return 1
++  ble/history/get-edited-entry -v ret "$index"
+ }
+ function ble/complete/auto-complete/source:history/.impl {
+   local opts=$1
+@@ -5810,14 +5837,16 @@
+   ble/complete/auto-complete/source:history/"$searcher" "$_ble_edit_str" || return "$?" # 0, 1 or 148
+   local command=$ret
+   [[ $command == "$_ble_edit_str" ]] && return 1
++  if ble/complete/auto-complete/source:history/.prefer-runnable-sudo "$_ble_edit_str" "$command"; then
++    command=$ret
++  fi
+   ble/complete/auto-complete/enter h 0 "${command:${#_ble_edit_str}}" '' "$command"
+ }
+ function ble/complete/auto-complete/source:history {
+   [[ $bleopt_complete_auto_history ]] || return 1
+   ble/complete/auto-complete/source:history/.impl light; local ext=$?
+   ((ext==0||ext==148)) && return "$ext"
+-  [[ $_ble_history_prefix || $_ble_history_load_done ]] &&
+-    ble/complete/auto-complete/source:history/.impl; local ext=$?
++  ble/complete/auto-complete/source:history/.impl; local ext=$?
+   ((ext==0||ext==148)) && return "$ext"
+ }
+ function ble/complete/auto-complete/source:syntax {
+@@ -5878,12 +5907,20 @@
+     ((ext==148)) && return "$ext"
+   done
+ }
++function ble/complete/auto-complete/before-render {
++  [[ $bleopt_complete_auto_complete ]] || return 0
++  [[ $_ble_decode_keymap == emacs || $_ble_decode_keymap == vi_[ic]map ]] || return 0
++  case $_ble_decode_widget_last in
++  (ble/widget/self-insert|ble/widget/batch-insert|ble/widget/magic-space|ble/widget/magic-slash)
++    # A mismatched character has already been redispatched to the normal keymap.
++    ble/complete/auto-complete.impl sync ;;
++  esac
++}
+ function ble/complete/auto-complete.idle {
+   ble/util/idle.wait-user-input
+   [[ $bleopt_complete_auto_complete ]] || return 1
+   [[ $_ble_decode_keymap == emacs || $_ble_decode_keymap == vi_[ic]map ]] || return 0
+   case $_ble_decode_widget_last in
+-  (ble/widget/self-insert|ble/widget/magic-space|ble/widget/magic-slash) ;;
+   (ble/widget/complete|ble/widget/vi_imap/complete)
+     [[ :$bleopt_complete_auto_complete_opts: == *:suppress-after-complete:* ]] && return 0 ;;
+   (*) return 0 ;;
+@@ -5968,7 +6005,10 @@
+   if [[ $_ble_complete_ac_type == [ch] ]]; then
+     if [[ $_ble_complete_ac_word == "$comps_new"* ]]; then
+       ((_ble_edit_ind+=${#ins}))
+-      [[ ! $_ble_complete_ac_word ]] && ble/widget/auto_complete/cancel
++      if [[ ! $_ble_complete_ac_word ]] ||
++        { [[ $_ble_complete_ac_type == h ]] && ((_ble_edit_ind == _ble_edit_mark)); }; then
++        ble/widget/auto_complete/cancel
++      fi
+       processed=1
+     fi
+   elif [[ $_ble_complete_ac_type == [rmaA] && $ins != [{,}] ]]; then

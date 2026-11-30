@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=terminal9
+Comment=Terminal emulator with word wrap written in C++
+Exec=terminal9
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=true
