@@ -5,7 +5,7 @@
 /tests/selection
 /tests/artifacts/
 /terminal9_*.deb
-!/terminal9_2.0_amd64.deb
+!/terminal9_2.1_amd64.deb
 
 # Office editor lock files
 .~lock.*#
