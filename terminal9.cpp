@@ -17,6 +17,7 @@
 
 #include <gtk/gtk.h>
 #include <vte/vte.h>
+#include <algorithm>
 #include <signal.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -39,19 +40,23 @@ static GdkRGBA g_bg = {0, 0, 0, 1};
 static char   *g_bgimg = nullptr;   // path to background picture, or nullptr
 static char    g_self_id[32] = "";  // this window's pid, stamped on spawned shells
 
-// keyboard-selection state stored per terminal leaf via g_object data.
-// Coords are BUFFER coords (same space as vte_terminal_get_cursor_position
-// and vte_terminal_get_text_range_format): row 0 = first scrollback line.
-// This VTE has no programmatic selection API, so we own the whole layer:
-// track bounds ourselves, paint the highlight ourselves, copy via get_text.
+// The anchor and moving end are caret positions in the terminal buffer.
+// The selection covers the cells from the earlier caret up to the later caret.
+struct Cell {
+    long col, row;
+};
+
+static bool operator<(Cell a, Cell b)
+{
+    return a.row < b.row || (a.row == b.row && a.col < b.col);
+}
+
 struct Sel {
-    long lo_col, lo_row;           // anchor end
-    long hi_col, hi_row;           // moving end
-    long anchor_col, anchor_row;   // collapse point after a plain arrow
-    gboolean anchor_valid;
-    gboolean active;               // highlight currently shown
-    gboolean extend;               // a Shift+Arrow session is in progress
-    int mode;                      // 0=chars 1=extending up 2=extending down
+    Cell anchor, end;
+    long preferred_col;
+    bool extending;
+
+    bool has_range() const { return extending && (anchor < end || end < anchor); }
 };
 
 // paint the pane's background picture stretched to fill
@@ -82,12 +87,12 @@ static Sel *sel_for(GtkWidget *leaf)
     return s;
 }
 
-// content bounds of a buffer row: *start = first content column (past any
+// clickable bounds of the shell cursor's row: *start = first content column (past any
 // shell prompt), *end = last real character column. Prompts are detected by
 // a trailing "$ ", "# ", "% " or "> " marker so they are never treated as
 // selectable text. NB: end_col is EXCLUSIVE in same-row ranges, so we
 // extract to `cols` to actually see the last cell.
-static void line_bounds(VteTerminal *vte, long row, long cols,
+static void clickable_line_bounds(VteTerminal *vte, long row, long cols,
                         long *start, long *end)
 {
     *start = 0;
@@ -116,90 +121,205 @@ static void line_bounds(VteTerminal *vte, long row, long cols,
     g_free(txt);
 }
 
-// endpoints in reading order (selection can grow in either direction)
-static void sel_order(Sel *s, long *sc, long *sr, long *ec, long *er)
+static gsize range_length(VteTerminal *vte, Cell start, Cell end)
 {
-    if (s->lo_row < s->hi_row ||
-        (s->lo_row == s->hi_row && s->lo_col <= s->hi_col)) {
-        *sc = s->lo_col; *sr = s->lo_row;
-        *ec = s->hi_col; *er = s->hi_row;
-    } else {
-        *sc = s->hi_col; *sr = s->hi_row;
-        *ec = s->lo_col; *er = s->lo_row;
-    }
+    gsize length = 0;
+    g_free(vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT,
+        start.row, start.col, end.row, end.col, &length));
+    return length;
 }
 
-// draw the highlight ourselves after VTE paints (connect_after "draw")
+// Find the last occupied column using VTE's cell ranges. Counting UTF-8
+// characters would put the caret inside wide glyphs and tab stops.
+static long row_end(VteTerminal *vte, long row, long cols)
+{
+    gsize size = range_length(vte, {0, row}, {cols, row});
+    if (!size)
+        return 0;
+    long first = 1, last = cols;
+    while (first < last) {
+        long mid = first + (last - first) / 2;
+        if (range_length(vte, {0, row}, {mid, row}) < size)
+            first = mid + 1;
+        else
+            last = mid;
+    }
+
+    g_autofree gchar *glyph = vte_terminal_get_text_range_format(
+        vte, VTE_FORMAT_TEXT, row, first - 1, row, first, nullptr);
+    if (!glyph || !*glyph)
+        return first;
+    if (*glyph == '\t')
+        return std::min(cols, ((first - 1) / 8 + 1) * 8);
+    gunichar ch = g_utf8_get_char(glyph);
+    bool wide = g_unichar_iswide(ch) ||
+        (vte_terminal_get_cjk_ambiguous_width(vte) == 2 && g_unichar_iswide_cjk(ch));
+    return std::min(cols, first + wide);
+}
+
+static long before_glyph(VteTerminal *vte, long row, long col)
+{
+    while (col > 0 && !range_length(vte, {col, row}, {col + 1, row}))
+        --col;
+    return col;
+}
+
+static long after_glyph(VteTerminal *vte, long row, long col, long end)
+{
+    ++col;
+    while (col < end && !range_length(vte, {col, row}, {col + 1, row}))
+        ++col;
+    return col;
+}
+
+static bool has_line_break(VteTerminal *vte, long row, long cols)
+{
+    return range_length(vte, {cols, row}, {0, row + 1}) != 0;
+}
+
+static GtkBorder terminal_padding(GtkWidget *term)
+{
+    GtkBorder padding;
+    GtkStyleContext *style = gtk_widget_get_style_context(term);
+    gtk_style_context_get_padding(style, gtk_style_context_get_state(style), &padding);
+    return padding;
+}
+
 static gboolean draw_sel_highlight(GtkWidget *term, cairo_t *cr, gpointer leaf_p)
 {
     Sel *s = sel_for(GTK_WIDGET(leaf_p));
-    if (!s->active)
+    if (!s->has_range())
         return FALSE;
+
     VteTerminal *vte = VTE_TERMINAL(term);
     double cw = vte_terminal_get_char_width(vte);
     double ch = vte_terminal_get_char_height(vte);
-    if (cw < 1 || ch < 1)
-        return FALSE;
-    long off = (long)gtk_adjustment_get_value(
-        gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte)));
-    long rows = vte_terminal_get_row_count(vte);
     long cols = vte_terminal_get_column_count(vte);
-    long sc, sr, ec, er;
-    sel_order(s, &sc, &sr, &ec, &er);
-    if (sc == ec && sr == er)
-        return FALSE;                          // collapsed point - nothing to show
-    long r1 = sr - off, r2 = er - off;         // buffer rows -> screen rows
+    GtkAdjustment *scroll = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte));
+    double offset = gtk_adjustment_get_value(scroll);
+    long rows = vte_terminal_get_row_count(vte);
+    GtkBorder padding = terminal_padding(term);
+    Cell start = std::min(s->anchor, s->end);
+    Cell end = std::max(s->anchor, s->end);
 
+    cairo_save(cr);
+    cairo_translate(cr, padding.left, padding.top);
+    cairo_rectangle(cr, 0, 0, cols * cw, rows * ch);
+    cairo_clip(cr);
     cairo_set_source_rgba(cr, 0.35, 0.6, 1.0, 0.35);
-    for (long r = r1 > 0 ? r1 : 0; r <= r2 && r <= rows - 1; r++) {
-        long ls, le;
-        line_bounds(vte, r + off, cols, &ls, &le);
-        double x0 = (r == r1) ? (sc > ls ? sc : ls) * cw : ls * cw;
-        double x1 = (r == r2) ? (ec + 1) * cw : (le + 1) * cw;
-        if (x1 <= x0)
-            continue;                    // nothing real on this row
-        cairo_rectangle(cr, x0, r * ch, x1 - x0, ch);
+    for (long row = std::max(start.row, static_cast<long>(offset));
+         row <= end.row && row < offset + rows; ++row) {
+        long left = row == start.row ? start.col : 0;
+        long right = row == end.row ? end.col : row_end(vte, row, cols);
+        // A selected hard line break gets one highlighted cell, even on an empty row.
+        if (row < end.row && right < cols && has_line_break(vte, row, cols))
+            ++right;
+        if (right > left)
+            cairo_rectangle(cr, left * cw, (row - offset) * ch, (right - left) * cw, ch);
     }
     cairo_fill(cr);
+    cairo_restore(cr);
     return FALSE;
 }
 
-// put the selected text on a clipboard target (CLIPBOARD or PRIMARY).
-// Extracted per row so prompt prefixes and blank remainders are skipped;
-// rows joined with newlines except across soft-wrapped (full-width) rows.
-static void copy_sel_to(GtkWidget *term, Sel *s, GdkAtom which)
+static bool copy_sel_to(GtkWidget *term, const Sel *s, GdkAtom which)
+{
+    if (!s->has_range())
+        return false;
+    Cell start = std::min(s->anchor, s->end);
+    Cell end = std::max(s->anchor, s->end);
+    g_autofree gchar *text = vte_terminal_get_text_range_format(VTE_TERMINAL(term),
+        VTE_FORMAT_TEXT, start.row, start.col, end.row, end.col, nullptr);
+    if (!text || !*text)
+        return false;
+    gtk_clipboard_set_text(gtk_widget_get_clipboard(term, which), text, -1);
+    return true;
+}
+
+static void clear_keyboard_selection(GtkWidget *term, Sel *s)
+{
+    if (s->has_range())
+        gtk_widget_queue_draw(term);
+    s->extending = false;
+}
+
+static long last_content_row(VteTerminal *vte, GtkAdjustment *scroll, long cols)
+{
+    long cursor_row;
+    vte_terminal_get_cursor_position(vte, nullptr, &cursor_row);
+    long row = static_cast<long>(gtk_adjustment_get_upper(scroll)) - 1;
+    while (row > cursor_row && !range_length(vte, {0, row}, {cols, row}))
+        --row;
+    return row;
+}
+
+static void extend_keyboard_selection(GtkWidget *term, Sel *s, guint key)
 {
     VteTerminal *vte = VTE_TERMINAL(term);
+    GtkAdjustment *scroll = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte));
     long cols = vte_terminal_get_column_count(vte);
-    long sc, sr, ec, er;
-    sel_order(s, &sc, &sr, &ec, &er);
-    if (sc == ec && sr == er)
-        return;                         // collapsed point - nothing selected
-    GString *out = g_string_new(NULL);
-    for (long r = sr; r <= er; r++) {
-        long ls, le;
-        line_bounds(vte, r, cols, &ls, &le);
-        long a = (r == sr) ? sc : ls;
-        if (a < ls) a = ls;             // never include a prompt
-        long b = (r == er) ? (ec < le ? ec : le) : le;   // never copy blank tail
-        if (b >= a) {
-            long bnd = b + 1;
-            if (bnd > cols) bnd = cols;   // same-row end_col is exclusive
-            gsize n = 0;
-            gchar *t = vte_terminal_get_text_range_format(
-                vte, VTE_FORMAT_TEXT, r, a, r, bnd, &n);
-            if (t) {
-                g_string_append_len(out, t, (gssize)n);
-                g_free(t);
-            }
-        }
-        if (r < er && le < cols - 1)
-            g_string_append_c(out, '\n');   // no break across soft-wraps
+    long first_row = static_cast<long>(gtk_adjustment_get_lower(scroll));
+    long last_row = last_content_row(vte, scroll, cols);
+    if (!s->extending || s->anchor.row < first_row || s->anchor.row > last_row) {
+        vte_terminal_unselect_all(vte);
+        Cell cursor;
+        vte_terminal_get_cursor_position(vte, &cursor.col, &cursor.row);
+        long top = static_cast<long>(gtk_adjustment_get_value(scroll));
+        long bottom = top + vte_terminal_get_row_count(vte) - 1;
+        cursor.row = std::min(std::clamp(cursor.row, top, bottom), last_row);
+        long end = row_end(vte, cursor.row, cols);
+        cursor.col = std::clamp(cursor.col, 0L, end);
+        if (cursor.col < end)
+            cursor.col = before_glyph(vte, cursor.row, cursor.col);
+        s->anchor = s->end = cursor;
+        s->preferred_col = cursor.col;
+        s->extending = true;
     }
-    if (out->len)
-        gtk_clipboard_set_text(gtk_clipboard_get(which), out->str,
-                               (gint)out->len);
-    g_string_free(out, TRUE);
+
+    bool had_range = s->has_range();
+    Cell &at = s->end;
+    at.row = std::clamp(at.row, first_row, last_row);
+    long end = row_end(vte, at.row, cols);
+    at.col = std::min(at.col, end);
+    switch (key) {
+    case GDK_KEY_Left:
+        if (at.col > 0) {
+            at.col = before_glyph(vte, at.row, at.col - 1);
+        } else if (at.row > first_row) {
+            --at.row;
+            at.col = row_end(vte, at.row, cols);
+            if (at.col > 0 && !has_line_break(vte, at.row, cols))
+                at.col = before_glyph(vte, at.row, at.col - 1);
+        }
+        s->preferred_col = at.col;
+        break;
+    case GDK_KEY_Right:
+        if (at.col < end) {
+            at.col = after_glyph(vte, at.row, at.col, end);
+        } else if (at.row < last_row) {
+            bool hard_break = has_line_break(vte, at.row, cols);
+            ++at.row;
+            at.col = 0;
+            long next_end = row_end(vte, at.row, cols);
+            if (!hard_break && next_end > 0)
+                at.col = after_glyph(vte, at.row, 0, next_end);
+        }
+        s->preferred_col = at.col;
+        break;
+    case GDK_KEY_Up:
+    case GDK_KEY_Down:
+        at.row = std::clamp(at.row + (key == GDK_KEY_Up ? -1 : 1), first_row, last_row);
+        end = row_end(vte, at.row, cols);
+        at.col = std::min(s->preferred_col, end);
+        if (at.col < end)
+            at.col = before_glyph(vte, at.row, at.col);
+        break;
+    }
+
+    gtk_adjustment_clamp_page(scroll, at.row, at.row + 1);
+    gtk_widget_queue_draw(term);
+    if (!copy_sel_to(term, s, GDK_SELECTION_PRIMARY) && had_range)
+        gtk_clipboard_clear(gtk_widget_get_clipboard(term, GDK_SELECTION_PRIMARY));
 }
 
 // primary click: clear our highlight, and if the click lands on a real
@@ -208,12 +328,7 @@ static void copy_sel_to(GtkWidget *term, Sel *s, GdkAtom which)
 static gboolean on_term_click(GtkWidget *t, GdkEventButton *ev, gpointer leaf_p)
 {
     Sel *s = sel_for(GTK_WIDGET(leaf_p));
-    s->anchor_valid = FALSE;
-    if (s->active) {
-        s->active = FALSE;
-        s->extend = FALSE;
-        gtk_widget_queue_draw(t);
-    }
+    clear_keyboard_selection(t, s);
     if (ev->type != GDK_BUTTON_PRESS || ev->button != 1 ||
         (ev->state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK)))
         return FALSE;
@@ -224,16 +339,18 @@ static gboolean on_term_click(GtkWidget *t, GdkEventButton *ev, gpointer leaf_p)
         return FALSE;
     long off = (long)gtk_adjustment_get_value(
         gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(v)));
-    long col = (long)(ev->x / cw);
-    long row = off + (long)(ev->y / ch);
+    GtkBorder padding = terminal_padding(t);
+    if (ev->x < padding.left || ev->y < padding.top)
+        return FALSE;
+    long col = (long)((ev->x - padding.left) / cw);
+    long row = off + (long)((ev->y - padding.top) / ch);
     long ls, le;
-    line_bounds(v, row, vte_terminal_get_column_count(v), &ls, &le);
+    clickable_line_bounds(v, row, vte_terminal_get_column_count(v), &ls, &le);
     if (col < ls || col > le)
         return FALSE;                       // blank space or prompt
     glong ccol = 0, crow = 0;
     vte_terminal_get_cursor_position(v, &ccol, &crow);
-    long buf = (crow >= off) ? crow : crow + off;
-    if (buf != row)
+    if (crow != row)
         return FALSE;                       // cursor lives on a different row
     long d = col - ccol;
     const char *seq = d > 0 ? "\e[C" : "\e[D";
@@ -293,163 +410,26 @@ static gboolean on_term_key_press(GtkWidget *term, GdkEventKey *ev, gpointer lea
         return TRUE;
     }
 
+    if (mods == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) &&
+        gdk_keyval_to_upper(ev->keyval) == GDK_KEY_C) {
+        if (!copy_sel_to(term, s, GDK_SELECTION_CLIPBOARD))
+            vte_terminal_copy_clipboard_format(vte, VTE_FORMAT_TEXT);
+        return TRUE;
+    }
+
     if (mods == GDK_SHIFT_MASK) {
-        gboolean arrow = FALSE;
         switch (ev->keyval) {
-        case GDK_KEY_Left:  case GDK_KEY_Right:
-        case GDK_KEY_Up:    case GDK_KEY_Down:
-            arrow = TRUE;
-            break;
-        default:
-            break;
+        case GDK_KEY_Left: case GDK_KEY_Right:
+        case GDK_KEY_Up:   case GDK_KEY_Down:
+            extend_keyboard_selection(term, s, ev->keyval);
+            return TRUE;
         }
-        if (!arrow)
-            return FALSE;              // Shift+<other> -> normal handling
-
-        glong cols = vte_terminal_get_column_count(vte);
-        glong rows = vte_terminal_get_row_count(vte);
-        if (cols < 1 || rows < 1)
-            return FALSE;
-        long off = (long)gtk_adjustment_get_value(
-            gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte)));
-
-        if (!s->extend) {
-            if (s->anchor_valid) {
-                // resume from where a plain arrow collapsed the selection
-                s->lo_col = s->hi_col = s->anchor_col;
-                s->lo_row = s->hi_row = s->anchor_row;
-                s->anchor_valid = FALSE;
-            } else {
-                // new session: re-anchor at the CURRENT cursor position
-                glong ccol = 0, crow = 0;
-                vte_terminal_get_cursor_position(vte, &ccol, &crow);
-                long buf = (crow >= off) ? crow : crow + off;   // -> buffer row
-                if (ccol < 0) ccol = 0;
-                if (ccol >= cols) ccol = cols - 1;
-                if (buf < off) buf = off;
-                if (buf >= off + rows) buf = off + rows - 1;
-                s->lo_col = s->hi_col = ccol;
-                s->lo_row = s->hi_row = buf;
-            }
-            s->active = TRUE;
-            s->extend = TRUE;
-            s->mode = 0;
-        }
-
-        switch (ev->keyval) {
-        case GDK_KEY_Left: {
-            long ls, le;
-            line_bounds(vte, s->hi_row, cols, &ls, &le);
-            if (s->hi_col > ls) {
-                s->hi_col--;                   // stop at content start, never the prompt
-            } else if (s->hi_row > 0) {
-                // wrap to the last real char of the previous content row
-                long r = s->hi_row - 1, s2 = 0, e2 = -1;
-                for (; r >= 0; r--) {
-                    line_bounds(vte, r, cols, &s2, &e2);
-                    if (e2 >= s2 && e2 > 0) break;   // row with real content
-                }
-                if (r >= 0) { s->hi_row = r; s->hi_col = e2; }
-            }
-            s->mode = 0;
-            break;
-        }
-        case GDK_KEY_Right: {
-            long ls, le;
-            line_bounds(vte, s->hi_row, cols, &ls, &le);
-            if (s->hi_col < ls) {
-                s->hi_col = ls;                    // inside prompt -> jump to content
-                if (s->lo_row == s->hi_row && s->lo_col < ls)
-                    s->lo_col = ls;                // pull the anchor out of the prompt
-            } else if (s->hi_col < cols - 1) {
-                s->hi_col++;                       // march right one cell per press
-            } else if (s->hi_row < off + rows - 1) {
-                // at the screen edge -> wrap to the next row
-                s->hi_row++;
-                long s2, e2;
-                line_bounds(vte, s->hi_row, cols, &s2, &e2);
-                s->hi_col = (e2 >= s2 && e2 > 0) ? s2 : 0;
-            }
-            s->mode = 0;
-            break;
-        }
-        case GDK_KEY_Up:
-            if (s->mode != 1) {
-                long ls, le;
-                line_bounds(vte, s->hi_row, cols, &ls, &le);
-                s->hi_col = ls < s->lo_col ? ls : s->lo_col;  // left, not into the prompt
-                s->mode = 1;
-            } else if (s->lo_row > 0) {
-                s->lo_row--;                   // then one whole line up per press
-                long ls, le;
-                line_bounds(vte, s->lo_row, cols, &ls, &le);
-                s->lo_col = ls;
-                line_bounds(vte, s->hi_row, cols, &ls, &le);
-                s->hi_col = le;
-            }
-            break;
-        case GDK_KEY_Down:
-            if (s->mode != 2) {
-                long ls, le;
-                line_bounds(vte, s->hi_row, cols, &ls, &le);
-                s->hi_col = le > s->lo_col ? le : s->lo_col;  // right, not back into the prompt
-                s->mode = 2;
-            } else if (s->hi_row < off + rows - 1) {
-                s->hi_row++;                   // then one whole line down per press
-                long ls, le;
-                line_bounds(vte, s->hi_row, cols, &ls, &le);
-                s->hi_col = le;
-                line_bounds(vte, s->lo_row, cols, &ls, &le);
-                if (s->lo_col < ls) s->lo_col = ls;  // clamp out of the prompt only
-            }
-            break;
-        }
-
-        gtk_widget_queue_draw(term);
-        copy_sel_to(term, s, GDK_SELECTION_PRIMARY);   // like a real selection
-        return TRUE;
     }
 
-    // Escape clears our highlight; everything else passes through
-    if (ev->keyval == GDK_KEY_Escape && s->active) {
-        s->active = FALSE;
-        s->extend = FALSE;
-        gtk_widget_queue_draw(term);
-        return TRUE;
-    }
-    // a plain arrow collapses the selection to its near/far edge (the next
-    // Shift+Arrow resumes from there) - VTE still gets the key so the shell
-    // cursor moves too
-    switch (ev->keyval) {
-    case GDK_KEY_Left:  case GDK_KEY_Right:
-    case GDK_KEY_Up:    case GDK_KEY_Down:
-        if (s->active) {
-            long sc, sr, ec, er;
-            sel_order(s, &sc, &sr, &ec, &er);
-            if (ev->keyval == GDK_KEY_Left || ev->keyval == GDK_KEY_Up) {
-                s->anchor_col = sc; s->anchor_row = sr;
-            } else {
-                s->anchor_col = ec; s->anchor_row = er;
-            }
-            s->anchor_valid = TRUE;
-            s->active = FALSE;
-            s->extend = FALSE;
-            gtk_widget_queue_draw(term);
-        } else {
-            // no selection to collapse - the cursor moved on, so any
-            // stored collapse point is stale now
-            s->anchor_valid = FALSE;
-        }
-        break;
-    default:
-        // any other real key ends the session and drops the collapse anchor
-        if (!is_modifier_key(ev->keyval)) {
-            s->extend = FALSE;
-            s->anchor_valid = FALSE;
-        }
-        break;
-    }
-    return FALSE;
+    bool dismiss = ev->keyval == GDK_KEY_Escape && s->has_range();
+    if (!is_modifier_key(ev->keyval))
+        clear_keyboard_selection(term, s);
+    return dismiss;
 }
 
 // ---------------------------------------------------------------- spawning
@@ -1057,9 +1037,7 @@ static void do_copy()
     if (!t)
         return;
     Sel *s = sel_for(leaf);
-    if (s->active)
-        copy_sel_to(t, s, GDK_SELECTION_CLIPBOARD);
-    else
+    if (!copy_sel_to(t, s, GDK_SELECTION_CLIPBOARD))
         vte_terminal_copy_clipboard_format(VTE_TERMINAL(t), VTE_FORMAT_TEXT);
 }
 static void do_paste()      { if (GtkWidget *t = active_term()) vte_terminal_paste_clipboard(VTE_TERMINAL(t)); }
