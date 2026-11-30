@@ -41,6 +41,12 @@ static char   *g_bgimg = nullptr;   // path to background picture, or nullptr
 static char    g_self_id[32] = "";  // this window's pid, stamped on spawned shells
 static constexpr char EDITOR_ACTIVE[] = "vte.ext.terminal9.editor";
 
+static bool selection_debug_enabled()
+{
+    const char *value = g_getenv("TERMINAL9_DEBUG_SELECTION");
+    return value && g_str_equal(value, "1");
+}
+
 static void register_editor_property()
 {
     // VTE registers its built-in property IDs during class initialization.
@@ -350,6 +356,15 @@ static void extend_keyboard_selection(GtkWidget *term, Sel *s, guint key)
         gtk_clipboard_clear(gtk_widget_get_clipboard(term, GDK_SELECTION_PRIMARY));
 }
 
+static void editor_property_changed(VteTerminal *vte, const char *, gpointer)
+{
+    gboolean active = FALSE;
+    bool known = vte_terminal_get_termprop_bool(vte, EDITOR_ACTIVE, &active);
+    g_printerr("terminal9[%ld] selection: pane=%p editor=%s\n",
+               static_cast<long>(getpid()), static_cast<void *>(vte),
+               !known ? "unset" : active ? "active" : "inactive");
+}
+
 static void editor_cursor_moved(VteTerminal *vte, GtkWidget *leaf)
 {
     Sel *s = sel_for(leaf);
@@ -364,17 +379,28 @@ static void editor_cursor_moved(VteTerminal *vte, GtkWidget *leaf)
 static bool select_in_editor(VteTerminal *vte, Sel *s, guint key)
 {
     gboolean active = FALSE;
-    if (!vte_terminal_get_termprop_bool(vte, EDITOR_ACTIVE, &active) || !active ||
-        (s->extending && !s->editor_selection))
-        return false;
+    bool known = vte_terminal_get_termprop_bool(vte, EDITOR_ACTIVE, &active);
     Cell cursor;
     vte_terminal_get_cursor_position(vte, &cursor.col, &cursor.row);
     GtkAdjustment *scroll = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte));
     double top = gtk_adjustment_get_value(scroll);
-    if (cursor.row < top || cursor.row >= top + vte_terminal_get_row_count(vte) ||
+    long rows = vte_terminal_get_row_count(vte);
+    const char *reason = !known ? "editor-marker-unset" : !active ? "editor-inactive" :
+        (s->extending && !s->editor_selection) ? "output-selection-in-progress" :
         (s->mouse_ready && (s->mouse_end < cursor || cursor < s->mouse_end ||
-                            s->mouse_anchor < cursor || cursor < s->mouse_anchor)))
+                            s->mouse_anchor < cursor || cursor < s->mouse_anchor)) ?
+        "mouse-output-anchor" : nullptr;
+    if (selection_debug_enabled()) {
+        g_printerr("terminal9[%ld] selection: pane=%p key=%s route=%s cursor=%ld,%ld top=%.2f rows=%ld\n",
+                   static_cast<long>(getpid()), static_cast<void *>(vte), gdk_keyval_name(key),
+                   reason ? reason : "editor", cursor.col, cursor.row, top, rows);
+    }
+    if (reason)
         return false;
+    // The editor cursor can be outside the viewport after clear or scrolling.
+    // Keep routing keys to the editor and bring its row into view when possible.
+    if (cursor.row < top || cursor.row >= top + rows)
+        gtk_adjustment_clamp_page(scroll, cursor.row, cursor.row + 1);
     if (!s->editor_selection) {
         vte_terminal_unselect_all(vte);
         s->anchor = s->end = cursor;
@@ -432,8 +458,19 @@ static gboolean on_term_click(GtkWidget *t, GdkEventButton *ev, gpointer leaf_p)
     clear_keyboard_selection(t, s);
     if (ev->type == GDK_BUTTON_PRESS &&
         !(ev->state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_MOD1_MASK))) {
-        s->mouse_anchor = s->mouse_end = pointer_cell(t, ev->x, ev->y, true);
-        s->mouse_tracking = true;
+        VteTerminal *vte = VTE_TERMINAL(t);
+        GtkBorder padding = terminal_padding(t);
+        GtkAdjustment *scroll = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte));
+        long cols = vte_terminal_get_column_count(vte);
+        long col = (ev->x - padding.left) / vte_terminal_get_char_width(vte);
+        long row = static_cast<long>(gtk_adjustment_get_value(scroll)) +
+                   static_cast<long>((ev->y - padding.top) / vte_terminal_get_char_height(vte));
+        // Blank space must not become a scrollback selection anchor.
+        if (ev->x >= padding.left && ev->y >= padding.top && col < cols &&
+            row <= last_content_row(vte, scroll, cols) && col < row_end(vte, row, cols)) {
+            s->mouse_anchor = s->mouse_end = pointer_cell(t, ev->x, ev->y, true);
+            s->mouse_tracking = true;
+        }
         gtk_widget_grab_focus(t);
     }
     if (ev->type != GDK_BUTTON_PRESS || ev->button != 1 ||
@@ -656,6 +693,13 @@ static gchar *bash_startup_path()
     return nullptr;
 }
 
+static void on_shell_spawned(VteTerminal *, GPid, GError *error, gpointer)
+{
+    if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_printerr("terminal9[%ld]: failed to start shell: %s\n",
+                   static_cast<long>(getpid()), error->message);
+}
+
 static GtkWidget *spawn_term()
 {
     GtkWidget *term = vte_terminal_new();
@@ -693,7 +737,7 @@ static GtkWidget *spawn_term()
         argv, envv,
         G_SPAWN_DEFAULT,
         reset_child_signals, nullptr, nullptr,
-        -1, nullptr, nullptr, nullptr);
+        -1, nullptr, on_shell_spawned, nullptr);
     g_strfreev(envv);
 
     return term;
@@ -753,6 +797,9 @@ static GtkWidget *make_leaf()
                              "value-changed", G_CALLBACK(gtk_widget_queue_draw), term);
     g_signal_connect(term, "key-press-event", G_CALLBACK(on_term_key_press), leaf);
     g_signal_connect(term, "cursor-moved", G_CALLBACK(editor_cursor_moved), leaf);
+    if (selection_debug_enabled())
+        g_signal_connect(term, "termprop-changed::vte.ext.terminal9.editor",
+                         G_CALLBACK(editor_property_changed), nullptr);
     GtkTargetEntry file_targets[] = {
         {const_cast<gchar *>("text/uri-list"), 0, 0}
     };

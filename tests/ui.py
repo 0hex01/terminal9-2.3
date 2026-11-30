@@ -165,6 +165,21 @@ def run(binary, selection_only):
             wait(lambda: (home / "ready").exists(), "Bash did not initialize")
             settle()
             clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            type_text("printf %s > \"$HOME/edit\" abcdef")
+            win = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(wid))
+            _, wx, wy = win.get_origin()
+            xd("mousemove", "--sync", wx + 10, wy + win.get_height() - 30)
+            xd("click", 1)
+            keys("shift+Left", "shift+Left", "shift+Left", "shift+Right")
+            keys("ctrl+shift+c")
+            assert clip.wait_for_text() == "ef", "editor selection did not follow cursor"
+            keys("Left")
+            type_text("X")
+            keys("Return")
+            edited = home / "edit"
+            wait(edited.exists, "edited command did not execute")
+            assert edited.read_text() == "abcXdef", "plain arrow moved from old shell cursor"
+            print("PASS: shell cursor, selection reversal, copy and mid-command edit")
             result = home / "multiline"
             type_text("if true; then")
             keys("Return")
@@ -180,17 +195,6 @@ def run(binary, selection_only):
             wait(pasted.exists, "Enter did not submit multiline paste")
             assert pasted.read_text() == "pastedblock"
             print("PASS: Enter continues incomplete syntax and submits multiline commands")
-            type_text("printf %s > \"$HOME/edit\" abcdef")
-            keys("shift+Left", "shift+Left", "shift+Left", "shift+Right")
-            keys("ctrl+shift+c")
-            assert clip.wait_for_text() == "ef", "editor selection did not follow cursor"
-            keys("Left")
-            type_text("X")
-            keys("Return")
-            edited = home / "edit"
-            wait(edited.exists, "edited command did not execute")
-            assert edited.read_text() == "abcXdef", "plain arrow moved from old shell cursor"
-            print("PASS: shell cursor, selection reversal, copy and mid-command edit")
             type_text("printf '\\033[2J\\033[Habcdef\\r\\n'; : > \"$HOME/rendered\"")
             keys("Return")
             wait(lambda: (home / "rendered").exists(), "test output did not render")
@@ -234,6 +238,16 @@ def run(binary, selection_only):
                 return
 
             keys("Escape")
+            type_text("clear")
+            keys("Return")
+            settle()
+            type_text("uiop")
+            keys("shift+Left", "shift+Left")
+            clip.set_text("NO SELECTION", -1)
+            keys("ctrl+shift+c")
+            assert clip.wait_for_text() == "op", "clear redirected selection to scrollback"
+            keys("ctrl+c")
+            print("PASS: shell cursor and selection after clear")
             source = FileSource()
             files = [home / "a b.txt", home / "it's $(touch PWNED) 界.txt"]
             for path in files:
