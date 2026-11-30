@@ -39,6 +39,15 @@ static GdkRGBA g_fg = {1, 1, 1, 1};
 static GdkRGBA g_bg = {0, 0, 0, 1};
 static char   *g_bgimg = nullptr;   // path to background picture, or nullptr
 static char    g_self_id[32] = "";  // this window's pid, stamped on spawned shells
+static constexpr char EDITOR_ACTIVE[] = "vte.ext.terminal9.editor";
+
+static void register_editor_property()
+{
+    // VTE registers its built-in property IDs during class initialization.
+    gpointer terminal_class = g_type_class_ref(VTE_TYPE_TERMINAL);
+    vte_install_termprop(EDITOR_ACTIVE, VTE_PROPERTY_BOOL, VTE_PROPERTY_FLAG_NONE);
+    g_type_class_unref(terminal_class);
+}
 
 // The anchor and moving end are caret positions in the terminal buffer.
 // The selection covers the cells from the earlier caret up to the later caret.
@@ -53,8 +62,11 @@ static bool operator<(Cell a, Cell b)
 
 struct Sel {
     Cell anchor, end;
+    Cell mouse_anchor, mouse_end;
     long preferred_col;
     bool extending;
+    bool editor_selection;
+    bool mouse_ready, mouse_tracking;
 
     bool has_range() const { return extending && (anchor < end || end < anchor); }
 };
@@ -188,7 +200,7 @@ static GtkBorder terminal_padding(GtkWidget *term)
 static gboolean draw_sel_highlight(GtkWidget *term, cairo_t *cr, gpointer leaf_p)
 {
     Sel *s = sel_for(GTK_WIDGET(leaf_p));
-    if (!s->has_range())
+    if (!s->extending || s->editor_selection)
         return FALSE;
 
     VteTerminal *vte = VTE_TERMINAL(term);
@@ -218,6 +230,11 @@ static gboolean draw_sel_highlight(GtkWidget *term, cairo_t *cr, gpointer leaf_p
             cairo_rectangle(cr, left * cw, (row - offset) * ch, (right - left) * cw, ch);
     }
     cairo_fill(cr);
+    // Output has no editable cursor. Show a caret at the moving edge instead.
+    cairo_set_source_rgba(cr, 0.76, 0.86, 1.0, 1.0);
+    cairo_rectangle(cr, std::min(s->end.col * cw, cols * cw - 2),
+                    (s->end.row - offset) * ch, 2, ch);
+    cairo_fill(cr);
     cairo_restore(cr);
     return FALSE;
 }
@@ -238,9 +255,10 @@ static bool copy_sel_to(GtkWidget *term, const Sel *s, GdkAtom which)
 
 static void clear_keyboard_selection(GtkWidget *term, Sel *s)
 {
-    if (s->has_range())
+    if (s->extending)
         gtk_widget_queue_draw(term);
-    s->extending = false;
+    s->extending = s->editor_selection = false;
+    s->mouse_ready = s->mouse_tracking = false;
 }
 
 static long last_content_row(VteTerminal *vte, GtkAdjustment *scroll, long cols)
@@ -271,8 +289,18 @@ static void extend_keyboard_selection(GtkWidget *term, Sel *s, guint key)
         cursor.col = std::clamp(cursor.col, 0L, end);
         if (cursor.col < end)
             cursor.col = before_glyph(vte, cursor.row, cursor.col);
-        s->anchor = s->end = cursor;
-        s->preferred_col = cursor.col;
+        // A click in output is a selection caret, not the shell's input cursor.
+        // Keep a mouse drag's direction so Shift+Arrow extends its moving end.
+        if (s->mouse_ready && s->mouse_anchor.row >= first_row &&
+            s->mouse_anchor.row <= last_row &&
+            s->mouse_end.row >= first_row && s->mouse_end.row <= last_row) {
+            s->anchor = s->mouse_anchor;
+            s->end = s->mouse_end;
+        } else {
+            s->anchor = s->end = cursor;
+        }
+        s->mouse_ready = false;
+        s->preferred_col = s->end.col;
         s->extending = true;
     }
 
@@ -322,13 +350,92 @@ static void extend_keyboard_selection(GtkWidget *term, Sel *s, guint key)
         gtk_clipboard_clear(gtk_widget_get_clipboard(term, GDK_SELECTION_PRIMARY));
 }
 
+static void editor_cursor_moved(VteTerminal *vte, GtkWidget *leaf)
+{
+    Sel *s = sel_for(leaf);
+    if (!s->editor_selection)
+        return;
+    bool had_range = s->has_range();
+    vte_terminal_get_cursor_position(vte, &s->end.col, &s->end.row);
+    if (!copy_sel_to(GTK_WIDGET(vte), s, GDK_SELECTION_PRIMARY) && had_range)
+        gtk_clipboard_clear(gtk_widget_get_clipboard(GTK_WIDGET(vte), GDK_SELECTION_PRIMARY));
+}
+
+static bool select_in_editor(VteTerminal *vte, Sel *s, guint key)
+{
+    gboolean active = FALSE;
+    if (!vte_terminal_get_termprop_bool(vte, EDITOR_ACTIVE, &active) || !active ||
+        (s->extending && !s->editor_selection))
+        return false;
+    Cell cursor;
+    vte_terminal_get_cursor_position(vte, &cursor.col, &cursor.row);
+    GtkAdjustment *scroll = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte));
+    double top = gtk_adjustment_get_value(scroll);
+    if (cursor.row < top || cursor.row >= top + vte_terminal_get_row_count(vte) ||
+        (s->mouse_ready && (s->mouse_end < cursor || cursor < s->mouse_end ||
+                            s->mouse_anchor < cursor || cursor < s->mouse_anchor)))
+        return false;
+    if (!s->editor_selection) {
+        vte_terminal_unselect_all(vte);
+        s->anchor = s->end = cursor;
+        s->extending = s->editor_selection = true;
+        s->mouse_ready = false;
+    }
+    // Let the line editor move point, mark and paint the selected input. Plain
+    // arrows would also move point, but would not select (or replace) text.
+    char sequence[] = "\033[1;2A";
+    sequence[5] = key == GDK_KEY_Up ? 'A' : key == GDK_KEY_Down ? 'B' :
+                  key == GDK_KEY_Right ? 'C' : 'D';
+    vte_terminal_feed_child(vte, sequence, sizeof sequence - 1);
+    return true;
+}
+
+static Cell pointer_cell(GtkWidget *term, double x, double y, bool nearest_edge)
+{
+    VteTerminal *vte = VTE_TERMINAL(term);
+    GtkBorder padding = terminal_padding(term);
+    GtkAdjustment *scroll = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(term));
+    long cols = vte_terminal_get_column_count(vte);
+    long top = static_cast<long>(gtk_adjustment_get_value(scroll));
+    long row = top + static_cast<long>(std::max(0.0, y - padding.top) /
+                                      vte_terminal_get_char_height(vte));
+    row = std::clamp(row, static_cast<long>(gtk_adjustment_get_lower(scroll)),
+                    last_content_row(vte, scroll, cols));
+    double column = std::max(0.0, x - padding.left) / vte_terminal_get_char_width(vte);
+    long col = std::min(static_cast<long>(column + (nearest_edge ? 0.5 : 0.0)),
+                        row_end(vte, row, cols));
+    if (col < row_end(vte, row, cols))
+        col = before_glyph(vte, row, col);
+    return {col, row};
+}
+
+static gboolean on_term_release(GtkWidget *term, GdkEventButton *ev, gpointer leaf_p)
+{
+    Sel *s = sel_for(GTK_WIDGET(leaf_p));
+    if (ev->button == 1 && s->mouse_tracking) {
+        s->mouse_end = pointer_cell(term, ev->x, ev->y, true);
+        s->mouse_ready = true;
+        s->mouse_tracking = false;
+    }
+    return FALSE;
+}
+
 // primary click: clear our highlight, and if the click lands on a real
 // character of the cursor's row, move the shell cursor there by feeding
 // readline arrow keys; blank cells, the prompt and other rows do nothing
 static gboolean on_term_click(GtkWidget *t, GdkEventButton *ev, gpointer leaf_p)
 {
     Sel *s = sel_for(GTK_WIDGET(leaf_p));
+    // Opening the context menu must not discard the text it is about to copy.
+    if (ev->button != 1)
+        return FALSE;
     clear_keyboard_selection(t, s);
+    if (ev->type == GDK_BUTTON_PRESS &&
+        !(ev->state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_MOD1_MASK))) {
+        s->mouse_anchor = s->mouse_end = pointer_cell(t, ev->x, ev->y, true);
+        s->mouse_tracking = true;
+        gtk_widget_grab_focus(t);
+    }
     if (ev->type != GDK_BUTTON_PRESS || ev->button != 1 ||
         (ev->state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK)))
         return FALSE;
@@ -357,6 +464,60 @@ static gboolean on_term_click(GtkWidget *t, GdkEventButton *ev, gpointer leaf_p)
     for (long i = 0; i < (d > 0 ? d : -d); i++)
         vte_terminal_feed_child(v, seq, 3);
     return FALSE;
+}
+
+// File managers provide URI lists. Insert local paths as shell arguments, never
+// as commands, and use VTE's paste API so bracketed-paste mode is respected.
+static gchar *file_drop_text(gchar **uris)
+{
+    GString *text = g_string_new(nullptr);
+    for (gchar **uri = uris; uri && *uri; ++uri) {
+        g_autofree gchar *host = nullptr;
+        g_autofree gchar *path = g_filename_from_uri(*uri, &host, nullptr);
+        if (!path || (host && *host &&
+            g_ascii_strcasecmp(host, "localhost") != 0 &&
+            g_ascii_strcasecmp(host, g_get_host_name()) != 0) ||
+            !g_utf8_validate(path, -1, nullptr))
+            continue;
+        bool control = false;
+        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(path); *p; ++p)
+            control |= *p < 0x20 || *p == 0x7f;
+        if (control)
+            continue;
+        g_autofree gchar *quoted = g_shell_quote(path);
+        g_string_append(text, quoted);
+        g_string_append_c(text, ' ');
+    }
+    return g_string_free(text, FALSE);
+}
+
+static gboolean on_file_drop(GtkWidget *term, GdkDragContext *context,
+                             gint, gint, guint time, gpointer)
+{
+    GdkAtom target = gtk_drag_dest_find_target(term, context, nullptr);
+    if (target == GDK_NONE)
+        return FALSE;
+    gtk_drag_get_data(term, context, target, time);
+    return TRUE;
+}
+
+static void on_file_drop_received(GtkWidget *term, GdkDragContext *context,
+                                 gint, gint, GtkSelectionData *data,
+                                 guint, guint time, gpointer leaf_p)
+{
+    g_auto(GStrv) uris = gtk_selection_data_get_uris(data);
+    g_autofree gchar *text = file_drop_text(uris);
+    bool accepted = text && *text;
+    if (accepted) {
+        clear_keyboard_selection(term, sel_for(GTK_WIDGET(leaf_p)));
+        vte_terminal_unselect_all(VTE_TERMINAL(term));
+        gtk_widget_grab_focus(term);
+        GtkWidget *window = gtk_widget_get_toplevel(term);
+        if (GTK_IS_WINDOW(window))
+            gtk_window_present_with_time(GTK_WINDOW(window), time);
+        vte_terminal_paste_text(VTE_TERMINAL(term), text);
+    }
+    gtk_drag_finish(context, accepted, FALSE, time);
 }
 
 static gboolean is_modifier_key(guint kv)
@@ -421,12 +582,15 @@ static gboolean on_term_key_press(GtkWidget *term, GdkEventKey *ev, gpointer lea
         switch (ev->keyval) {
         case GDK_KEY_Left: case GDK_KEY_Right:
         case GDK_KEY_Up:   case GDK_KEY_Down:
-            extend_keyboard_selection(term, s, ev->keyval);
+            if (!select_in_editor(vte, s, ev->keyval))
+                extend_keyboard_selection(term, s, ev->keyval);
             return TRUE;
         }
     }
 
     bool dismiss = ev->keyval == GDK_KEY_Escape && s->has_range();
+    if (dismiss && s->editor_selection)
+        vte_terminal_feed_child(vte, "\007", 1); // ble.sh: cancel the active mark
     if (!is_modifier_key(ev->keyval))
         clear_keyboard_selection(term, s);
     return dismiss;
@@ -583,9 +747,20 @@ static GtkWidget *make_leaf()
     g_signal_connect_after(term, "draw", G_CALLBACK(draw_sel_highlight), leaf);
     g_signal_connect(term, "button-press-event",
                      G_CALLBACK(on_term_click), leaf);
+    g_signal_connect(term, "button-release-event",
+                     G_CALLBACK(on_term_release), leaf);
     g_signal_connect_swapped(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(term)),
                              "value-changed", G_CALLBACK(gtk_widget_queue_draw), term);
     g_signal_connect(term, "key-press-event", G_CALLBACK(on_term_key_press), leaf);
+    g_signal_connect(term, "cursor-moved", G_CALLBACK(editor_cursor_moved), leaf);
+    GtkTargetEntry file_targets[] = {
+        {const_cast<gchar *>("text/uri-list"), 0, 0}
+    };
+    gtk_drag_dest_set(term, static_cast<GtkDestDefaults>(
+        GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_HIGHLIGHT),
+        file_targets, G_N_ELEMENTS(file_targets), GDK_ACTION_COPY);
+    g_signal_connect(term, "drag-drop", G_CALLBACK(on_file_drop), nullptr);
+    g_signal_connect(term, "drag-data-received", G_CALLBACK(on_file_drop_received), leaf);
     // weak-ref the leaf for child-exited: it auto-NULLs when the leaf is
     // destroyed, so a late signal can't reach dead memory. (never freed -
     // freeing it here would itself be a use-after-free for late signals)
@@ -1373,6 +1548,7 @@ int main(int argc, char **argv)
     snprintf(g_self_id, sizeof g_self_id, "%ld", (long)getpid());
 
     gtk_init(&argc, &argv);
+    register_editor_property();
 
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "terminal9");

@@ -2,6 +2,8 @@
 /shell/blesh/
 /pkg/usr/bin/terminal9
 /pkg/usr/share/terminal9/
+/tests/selection
+/tests/artifacts/
 /terminal9_*.deb
 !/terminal9_2.0_amd64.deb
 

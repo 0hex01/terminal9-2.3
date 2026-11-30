@@ -43,4 +43,7 @@ for _terminal9_key in C-f C-e end M-f M-right S-RET S-C-m C-j C-RET; do
     ble-bind -m auto_complete -f "$_terminal9_key" auto_complete/cancel-default
 done
 unset _terminal9_key
+# Only route selection keys to the PTY while ble.sh is editing a command.
+blehook PRECMD+='builtin printf "\e]666;vte.ext.terminal9.editor=1\e\\\\" >&2'
+blehook PREEXEC+='builtin printf "\e]666;vte.ext.terminal9.editor=0\e\\\\" >&2'
 ble-attach

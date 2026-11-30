@@ -25,9 +25,16 @@ package:
 	$(MAKE) install DESTDIR="$(CURDIR)/pkg" PREFIX=/usr
 	dpkg-deb --root-owner-group --build pkg .
 
+tests/selection: tests/selection.cpp terminal9.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LDLIBS)
+
+test: tests/selection
+	./tests/selection
+
 clean:
 	rm -f terminal9
+	rm -f tests/selection
 	rm -rf shell/blesh
 
 .DELETE_ON_ERROR:
-.PHONY: install package clean
+.PHONY: install package test clean
