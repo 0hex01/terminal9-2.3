@@ -143,6 +143,7 @@ def editor_tests(home):
     sudo = home / "test-sudo"
     sudo.write_text('''#!/bin/sh
 if [ "$1" = -kn ]; then [ -f "$HOME/passwordless" ]; exit $?; fi
+if [ "$1" = -K ]; then exit 0; fi
 printf 'auth\\n' >> "$HOME/auth.calls"
 if [ -e "$HOME/wait-for-esc" ]; then
     printf '%s' "$3" >/dev/tty

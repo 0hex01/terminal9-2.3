@@ -2,7 +2,8 @@
 # pathname supplied by the shell, reads a user's history, or runs Terminal9.
 _terminal9_history_key() {
     local helper=/usr/libexec/terminal9-network/history-helper token=$1
-    # Ignore cached credentials; do not treat NOPASSWD as authentication.
+    # Drop any cached sudo timestamp. Then probe for true NOPASSWD behavior.
+    /usr/bin/sudo -K >/dev/null 2>&1 || true
     if /usr/bin/sudo -kn -- "$helper" </dev/null >/dev/null 2>&1; then
         printf '%s\n' 'Terminal9: sudo does not require authentication here; history stays locked.' >&2
         return 1
