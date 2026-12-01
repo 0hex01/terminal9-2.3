@@ -865,6 +865,49 @@ static GtkWidget *leaf_term(GtkWidget *leaf)
 
 // ----------------------------------------------------------- appearance
 
+static gchar *appearance_path(const char *name)
+{
+    return g_build_filename(g_get_user_config_dir(), "terminal9", name, nullptr);
+}
+
+static gchar *read_appearance(const char *name)
+{
+    g_autofree gchar *path = appearance_path(name);
+    gchar *value = nullptr;
+    g_file_get_contents(path, &value, nullptr, nullptr);
+    return value;
+}
+
+static void load_appearance()
+{
+    auto load_color = [](const char *name, GdkRGBA &color) {
+        g_autofree gchar *value = read_appearance(name);
+        GdkRGBA parsed;
+        if (value && gdk_rgba_parse(&parsed, value))
+            color = parsed;
+    };
+    load_color("text-color", g_fg);
+    load_color("background-color", g_bg);
+    g_bgimg = read_appearance("background-picture");
+    if (g_bgimg && !*g_bgimg)
+        g_clear_pointer(&g_bgimg, g_free);
+}
+
+// Separate files let independent windows change different settings safely.
+static void save_appearance(const char *name, const char *value)
+{
+    g_autofree gchar *path = appearance_path(name);
+    g_autofree gchar *dir = g_path_get_dirname(path);
+    if (g_mkdir_with_parents(dir, 0700) < 0) {
+        g_warning("terminal9: cannot create %s: %s", dir, g_strerror(errno));
+        return;
+    }
+    g_autoptr(GError) error = nullptr;
+    if (!g_file_set_contents_full(path, value, -1, GFileSetContentsFlags(
+            G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE), 0600, &error))
+        g_warning("terminal9: cannot save %s: %s", name, error->message);
+}
+
 static void apply_appearance_to(GtkWidget *leaf)
 {
     GtkWidget *term = leaf_term(leaf);
@@ -919,6 +962,18 @@ static void apply_appearance_all()
 
 static GtkWidget *prefs_win = nullptr;
 
+static void set_background_picture(GtkWidget *clear, gchar *path)
+{
+    g_free(g_bgimg);
+    g_bgimg = path;
+    auto *name = GTK_LABEL(g_object_get_data(G_OBJECT(clear), "picture-name"));
+    g_autofree gchar *base = path ? g_path_get_basename(path) : nullptr;
+    gtk_label_set_text(name, base ? base : "None");
+    gtk_widget_set_visible(clear, path != nullptr);
+    save_appearance("background-picture", path ? path : "");
+    apply_appearance_all();
+}
+
 static void show_prefs()
 {
     if (prefs_win) {
@@ -956,6 +1011,8 @@ static void show_prefs()
     g_signal_connect(fgb, "color-set",
                      G_CALLBACK(+[](GtkColorButton *b, gpointer) {
                          gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(b), &g_fg);
+                         g_autofree gchar *value = gdk_rgba_to_string(&g_fg);
+                         save_appearance("text-color", value);
                          apply_appearance_all();
                      }), nullptr);
 
@@ -969,6 +1026,8 @@ static void show_prefs()
     g_signal_connect(bgb, "color-set",
                      G_CALLBACK(+[](GtkColorButton *b, gpointer) {
                          gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(b), &g_bg);
+                         g_autofree gchar *value = gdk_rgba_to_string(&g_bg);
+                         save_appearance("background-color", value);
                          apply_appearance_all();
                      }), nullptr);
 
@@ -988,10 +1047,18 @@ static void show_prefs()
     gtk_grid_attach(GTK_GRID(grid), l3,     0, 2, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), picbtn, 1, 2, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), pname,  2, 2, 1, 1);
+    GtkWidget *clear = gtk_button_new_with_label("No picture");
+    gtk_grid_attach(GTK_GRID(grid), clear, 1, 3, 1, 1);
+    gtk_widget_set_no_show_all(clear, TRUE);
+    gtk_widget_set_visible(clear, g_bgimg != nullptr);
+    g_object_set_data(G_OBJECT(clear), "picture-name", pname);
+    g_signal_connect(clear, "clicked", G_CALLBACK(+[](GtkWidget *btn, gpointer) {
+        set_background_picture(btn, nullptr);
+    }), nullptr);
 
     enum { RESP_NO_PIC = 1 };
     g_signal_connect(picbtn, "clicked",
-                     G_CALLBACK(+[](GtkButton *, gpointer pname_w) {
+                     G_CALLBACK(+[](GtkButton *, gpointer clear_button) {
                          GtkWidget *d = gtk_file_chooser_dialog_new(
                              "Background picture",
                              prefs_win ? GTK_WINDOW(prefs_win) : nullptr,
@@ -1007,27 +1074,16 @@ static void show_prefs()
                          if (g_bgimg)
                              gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(d), g_bgimg);
                          g_signal_connect(d, "response",
-                             G_CALLBACK(+[](GtkDialog *dlg, gint resp, gpointer pw) {
-                                 if (resp == GTK_RESPONSE_ACCEPT) {
-                                     g_free(g_bgimg);
-                                     g_bgimg = gtk_file_chooser_get_filename(
-                                         GTK_FILE_CHOOSER(dlg));
-                                 } else if (resp == RESP_NO_PIC) {
-                                     g_free(g_bgimg);
-                                     g_bgimg = nullptr;
-                                 } else {
-                                     gtk_widget_destroy(GTK_WIDGET(dlg));
-                                     return;
-                                 }
-                                 g_autofree gchar *base =
-                                     g_bgimg ? g_path_get_basename(g_bgimg) : nullptr;
-                                 gtk_label_set_text(GTK_LABEL(pw),
-                                                    base ? base : "None");
-                                 apply_appearance_all();
+                             G_CALLBACK(+[](GtkDialog *dlg, gint resp, gpointer clear) {
+                                 if (resp == GTK_RESPONSE_ACCEPT)
+                                     set_background_picture(GTK_WIDGET(clear),
+                                         gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg)));
+                                 else if (resp == RESP_NO_PIC)
+                                     set_background_picture(GTK_WIDGET(clear), nullptr);
                                  gtk_widget_destroy(GTK_WIDGET(dlg));
-                             }), pname_w);
+                             }), clear_button);
                          gtk_widget_show_all(d);
-                     }), pname);
+                     }), clear);
 
     gtk_widget_show_all(prefs_win);
 }
@@ -1659,6 +1715,7 @@ int main(int argc, char **argv)
     snprintf(g_self_id, sizeof g_self_id, "%ld", (long)getpid());
 
     gtk_init(&argc, &argv);
+    load_appearance();
     register_editor_property();
 
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);

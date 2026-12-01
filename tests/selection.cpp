@@ -199,6 +199,83 @@ static void drop_paths()
     g_assert_cmpstr(empty, ==, "");
 }
 
+static void appearance_restart()
+{
+    if (g_test_subprocess()) {
+        const char *phase = g_getenv("T9_TEST_PHASE");
+        const bool first = !strcmp(phase, "set");
+        const bool clear = !strcmp(phase, "clear");
+        load_appearance();
+        show_prefs();
+        auto *grid = GTK_GRID(gtk_bin_get_child(GTK_BIN(prefs_win)));
+        auto button = [&](int row) { return gtk_grid_get_child_at(grid, 1, row); };
+        for (int row = 0; row < 2; ++row) {
+            GdkRGBA actual, expected;
+            gdk_rgba_parse(&expected, row ? "rgba(16,32,48,0.5)" : "#12ab34");
+            if (first) {
+                gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(button(row)), &expected);
+                g_signal_emit_by_name(button(row), "color-set");
+            } else {
+                gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(button(row)), &actual);
+                g_assert_true(gdk_rgba_equal(&actual, &expected));
+            }
+        }
+        const char *picture = g_getenv("T9_TEST_PICTURE");
+        if (!first)
+            g_assert_cmpstr(g_bgimg, ==, clear ? picture : nullptr);
+        g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(button(3))), ==, "No picture");
+        g_assert_cmpint(gtk_widget_get_visible(button(3)), ==, clear);
+        if (first) {
+            gtk_button_clicked(GTK_BUTTON(button(2)));
+            GList *windows = gtk_window_list_toplevels();
+            GtkWidget *chooser = nullptr;
+            for (GList *w = windows; w; w = w->next)
+                if (GTK_IS_FILE_CHOOSER_DIALOG(w->data))
+                    chooser = GTK_WIDGET(w->data);
+            g_list_free(windows);
+            g_assert_nonnull(chooser);
+            g_assert_true(gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(chooser), picture));
+            for (int i = 0; i < 25; ++i) {
+                Fixture::pump();
+                g_autofree gchar *selected = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser));
+                if (g_strcmp0(selected, picture) == 0) break;
+            }
+            gtk_dialog_response(GTK_DIALOG(chooser), GTK_RESPONSE_ACCEPT);
+            Fixture::pump();
+            g_assert_cmpstr(g_bgimg, ==, picture);
+            g_assert_true(gtk_widget_get_visible(button(3)));
+        } else if (clear) {
+            gtk_button_clicked(GTK_BUTTON(button(3)));
+            g_assert_null(g_bgimg);
+            g_assert_false(gtk_widget_get_visible(button(3)));
+            g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(gtk_grid_get_child_at(grid, 2, 2))), ==, "None");
+        }
+        return;
+    }
+    g_autofree gchar *tmp = g_dir_make_tmp("terminal9-appearance-XXXXXX", nullptr);
+    g_assert_nonnull(tmp);
+    g_autofree gchar *picture = g_build_filename(tmp, "test picture.png", nullptr);
+    g_autoptr(GdkPixbuf) pixel = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 1, 1);
+    gdk_pixbuf_fill(pixel, 0xabcdefFF);
+    g_assert_true(gdk_pixbuf_save(pixel, picture, "png", nullptr, nullptr));
+    for (auto phase : {"set", "clear", "check"}) {
+        g_auto(GStrv) env = g_get_environ();
+        env = g_environ_setenv(env, "XDG_CONFIG_HOME", tmp, TRUE);
+        env = g_environ_setenv(env, "T9_TEST_PICTURE", picture, TRUE);
+        env = g_environ_setenv(env, "T9_TEST_PHASE", phase, TRUE);
+        g_test_trap_subprocess_with_envp(nullptr, env, 10000000, G_TEST_SUBPROCESS_DEFAULT);
+        g_test_trap_assert_passed();
+    }
+    for (auto name : {"text-color", "background-color", "background-picture"}) {
+        g_autofree gchar *path = g_build_filename(tmp, "terminal9", name, nullptr);
+        unlink(path);
+    }
+    unlink(picture);
+    g_autofree gchar *dir = g_build_filename(tmp, "terminal9", nullptr);
+    rmdir(dir);
+    rmdir(tmp);
+}
+
 int main(int argc, char **argv)
 {
     gtk_init(&argc, &argv);
@@ -211,5 +288,6 @@ int main(int argc, char **argv)
     g_test_add_func("/selection/unicode-and-wrap", unicode_and_wrap);
     g_test_add_func("/selection/scrollback", scrollback);
     g_test_add_func("/drop/paths", drop_paths);
+    g_test_add_func("/appearance/restart", appearance_restart);
     return g_test_run();
 }
