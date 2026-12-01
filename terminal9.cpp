@@ -13,7 +13,7 @@
 //        Ctrl+Shift+N close all other windows
 //        Ctrl+Alt+N   open new window
 //        Ctrl+plus/minus/0          font zoom in/out/reset
-//        F11 fullscreen
+//        F11 fullscreen             F12 roll up to titlebar / restore
 
 #include <gtk/gtk.h>
 #include <vte/vte.h>
@@ -32,6 +32,7 @@ struct App {
 };
 
 static App app;
+static gint normal_width = 900, normal_height = 550;
 static double font_scale = 1.0;
 
 // appearance (shared by every pane)
@@ -1371,10 +1372,68 @@ static void split_v() { split_leaf(GTK_ORIENTATION_VERTICAL); }
 
 static void toggle_fullscreen()
 {
-    static bool fullscreen = false;
-    fullscreen = !fullscreen;
-    if (fullscreen) gtk_window_fullscreen(GTK_WINDOW(app.window));
-    else            gtk_window_unfullscreen(GTK_WINDOW(app.window));
+    if (gdk_window_get_state(gtk_widget_get_window(app.window)) & GDK_WINDOW_STATE_FULLSCREEN)
+        gtk_window_unfullscreen(GTK_WINDOW(app.window));
+    else
+        gtk_window_fullscreen(GTK_WINDOW(app.window));
+}
+
+static void toggle_rollup()
+{
+    static GdkWindowState state;
+    static GWeakRef focus;
+    static gulong handler;
+    GtkWindow *window = GTK_WINDOW(app.window);
+    GtkWidget *content = gtk_bin_get_child(GTK_BIN(window));
+    if (handler) {
+        g_signal_handler_disconnect(window, handler);
+        handler = 0;
+    }
+    if (gtk_widget_get_visible(content)) {
+        gint width, height;
+        gtk_window_get_size(window, &width, &height);
+        state = gdk_window_get_state(gtk_widget_get_window(app.window));
+        g_weak_ref_init(&focus, gtk_window_get_focus(window));
+        if (state & GDK_WINDOW_STATE_FULLSCREEN) gtk_window_unfullscreen(window);
+        if (state & GDK_WINDOW_STATE_MAXIMIZED) gtk_window_unmaximize(window);
+        gtk_widget_hide(content);
+        if (state & (GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_MAXIMIZED)) {
+            // Let GTK restore normal decorations before shrinking the content.
+            handler = g_signal_connect(window, "window-state-event", G_CALLBACK(+[](
+                GtkWidget *w, GdkEventWindowState *event, gpointer data) -> gboolean {
+                if (!(event->new_window_state & (GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_MAXIMIZED))) {
+                    g_signal_handler_disconnect(w, handler);
+                    handler = 0;
+                    if (!gtk_widget_get_visible(gtk_bin_get_child(GTK_BIN(w))))
+                        gtk_window_resize(GTK_WINDOW(w), GPOINTER_TO_INT(data), 1);
+                }
+                return FALSE;
+            }), GINT_TO_POINTER(width));
+        } else {
+            gtk_window_resize(window, width, 1);
+        }
+    } else {
+        gtk_widget_show(content);
+        gtk_window_resize(window, normal_width, normal_height);
+        if (state & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN)) {
+            // Let the WM acknowledge the restored normal size before it saves
+            // that geometry for the next unmaximize or unfullscreen.
+            handler = g_signal_connect(window, "configure-event", G_CALLBACK(+[](
+                GtkWidget *w, GdkEventConfigure *, gpointer) -> gboolean {
+                g_signal_handler_disconnect(w, handler);
+                handler = 0;
+                if (state & GDK_WINDOW_STATE_MAXIMIZED) gtk_window_maximize(GTK_WINDOW(w));
+                if (state & GDK_WINDOW_STATE_FULLSCREEN) gtk_window_fullscreen(GTK_WINDOW(w));
+                return FALSE;
+            }), nullptr);
+        }
+        auto *widget = GTK_WIDGET(g_weak_ref_get(&focus));
+        if (widget) {
+            gtk_widget_grab_focus(widget);
+            g_object_unref(widget);
+        }
+        g_weak_ref_clear(&focus);
+    }
 }
 
 static void new_window()
@@ -1388,7 +1447,7 @@ static void about_dialog()
 {
     gtk_show_about_dialog(GTK_WINDOW(app.window),
                           "program-name", "terminal9",
-                          "version", "2.1",
+                          "version", "2.2",
                           "comments", "A VTE-based terminal emulator",
                           nullptr);
 }
@@ -1420,6 +1479,7 @@ static void shortcuts_dialog()
         {"Ctrl+0",           "Reset zoom"},
         {"Ctrl+Shift+P",     "Preferences"},
         {"F11",              "Fullscreen"},
+        {"F12",              "Roll up to titlebar / restore"},
         {"exit",             "Close pane / tab / window"},
     };
 
@@ -1571,6 +1631,10 @@ static gboolean on_key_press(GtkWidget * /*w*/, GdkEventKey *ev, gpointer /*d*/)
     // (Shift+Arrow selection is handled per-terminal in on_term_key_press,
     //  before VTE can consume the keys)
 
+    if (mods == 0 && ev->keyval == GDK_KEY_F12) {
+        toggle_rollup();
+        return TRUE;
+    }
     if (ev->keyval == GDK_KEY_F11) {
         toggle_fullscreen();
         return TRUE;
@@ -1600,6 +1664,13 @@ int main(int argc, char **argv)
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "terminal9");
     gtk_window_set_default_size(GTK_WINDOW(app.window), 900, 550);
+    g_signal_connect(app.window, "size-allocate", G_CALLBACK(+[](GtkWidget *w, GtkAllocation *, gpointer) {
+        if (!gtk_widget_get_realized(w)) return;
+        auto state = gdk_window_get_state(gtk_widget_get_window(w));
+        if (!(state & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN))
+            && gtk_widget_get_visible(gtk_bin_get_child(GTK_BIN(w))))
+            gtk_window_get_size(GTK_WINDOW(w), &normal_width, &normal_height);
+    }), nullptr);
     g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
     g_signal_connect(app.window, "key-press-event", G_CALLBACK(on_key_press), nullptr);
     g_signal_connect(app.window, "button-press-event", G_CALLBACK(on_button_press), nullptr);

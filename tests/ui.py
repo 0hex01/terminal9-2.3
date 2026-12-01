@@ -144,7 +144,7 @@ class FileSource:
         settle()
 
 
-def run(binary, selection_only):
+def run(binary, selection_only, rollup_only=False):
     old = windows()
     previous = xd("getactivewindow", check=False)
     wid = None
@@ -165,6 +165,46 @@ def run(binary, selection_only):
             wait(lambda: (home / "ready").exists(), "Bash did not initialize")
             settle()
             clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            def size():
+                fields = dict(line.split("=", 1) for line in
+                              xd("getwindowgeometry", "--shell", wid).splitlines())
+                return int(fields["WIDTH"]), int(fields["HEIGHT"])
+
+            original = size()
+            type_text('printf restored > "$HOME/rollup"')
+            for _ in range(2):
+                keys("F12")
+                width, height = size()
+                assert width == original[0] and 0 < height < 120, (original, size())
+                keys("F12")
+                assert size() == original, (original, size())
+            keys("Return")
+            wait(lambda: (home / "rollup").exists(), "roll-up lost input or focus")
+            print(f"PASS: F12 {original} -> {(width, height)} -> {original}, input preserved")
+            keys("F11")
+            fullscreen = size()
+            keys("F12")
+            assert size()[1] < 120, size()
+            keys("F12")
+            assert size() == fullscreen, (fullscreen, size())
+            keys("F11")
+            assert size() == original, (original, size())
+            print("PASS: fullscreen roll-up and restore")
+            foreign = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(wid))
+            foreign.maximize()
+            settle()
+            maximized = size()
+            assert maximized != original, "window did not maximize"
+            keys("F12")
+            assert size()[1] < 120, size()
+            keys("F12")
+            assert size() == maximized, (maximized, size())
+            foreign.unmaximize()
+            settle()
+            assert size() == original, (original, size())
+            print("PASS: maximized roll-up and restore")
+            if rollup_only:
+                return
             type_text("printf %s > \"$HOME/edit\" abcdef")
             win = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(wid))
             _, wx, wy = win.get_origin()
@@ -301,5 +341,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "terminal9")
     parser.add_argument("--selection-only", action="store_true")
+    parser.add_argument("--rollup-only", action="store_true")
     args = parser.parse_args()
-    run(args.binary, args.selection_only)
+    run(args.binary, args.selection_only, args.rollup_only)
