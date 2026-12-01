@@ -16,12 +16,14 @@
 //        F11 fullscreen             F12 roll up to titlebar / restore
 
 #include <gtk/gtk.h>
+#include <gio/gunixsocketaddress.h>
 #include <vte/vte.h>
 #include <algorithm>
 #include <signal.h>
 #include <dirent.h>
 #include <unistd.h>
 #include <stdio.h>
+#include "history_store.hpp"
 
 static const char *FONT_NAME = "Monospace 10";
 static const gint SCROLLBACK_LINES = 10000;
@@ -438,6 +440,7 @@ static Cell pointer_cell(GtkWidget *term, double x, double y, bool nearest_edge)
 
 static gboolean on_term_release(GtkWidget *term, GdkEventButton *ev, gpointer leaf_p)
 {
+    if (ev->button == GDK_BUTTON_MIDDLE) return TRUE;
     Sel *s = sel_for(GTK_WIDGET(leaf_p));
     if (ev->button == 1 && s->mouse_tracking) {
         s->mouse_end = pointer_cell(term, ev->x, ev->y, true);
@@ -447,11 +450,84 @@ static gboolean on_term_release(GtkWidget *term, GdkEventButton *ev, gpointer le
     return FALSE;
 }
 
+enum class PastePolicy { Allow, Confirm, Reject };
+
+// Never try to repair a command by silently deleting control characters.
+static PastePolicy paste_policy(const char *text)
+{
+    if (!text || !g_utf8_validate(text, -1, nullptr))
+        return PastePolicy::Reject;
+    PastePolicy policy = PastePolicy::Allow;
+    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if (c == '\t') continue;
+        if (c == '\n' || c == 0x2028 || c == 0x2029)
+            policy = PastePolicy::Confirm;
+        else if (g_unichar_iscntrl(c) || c == 0x061c || c == 0x200e ||
+                 c == 0x200f || (c >= 0x202a && c <= 0x202e) ||
+                 (c >= 0x2066 && c <= 0x2069))
+            return PastePolicy::Reject;
+    }
+    return policy;
+}
+
+static void request_paste(GtkWidget *term, GdkAtom selection)
+{
+    // The target pane may close while the clipboard owner is responding.
+    auto *target = g_new(GWeakRef, 1);
+    g_weak_ref_init(target, term);
+    gtk_clipboard_request_text(gtk_widget_get_clipboard(term, selection),
+        +[](GtkClipboard *, const gchar *text, gpointer data) {
+            auto *ref = static_cast<GWeakRef *>(data);
+            g_autoptr(GtkWidget) t = GTK_WIDGET(g_weak_ref_get(ref));
+            g_weak_ref_clear(ref);
+            g_free(ref);
+            if (!t || !gtk_widget_get_realized(t) || !text || !*text) return;
+            auto policy = paste_policy(text);
+            if (policy == PastePolicy::Reject) {
+                GtkWidget *warning = gtk_message_dialog_new(GTK_WINDOW(gtk_widget_get_toplevel(t)),
+                    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_WARNING, GTK_BUTTONS_CLOSE,
+                    "Paste blocked: the text contains hidden control characters.");
+                gtk_window_set_title(GTK_WINDOW(warning), "Paste blocked");
+                g_signal_connect(warning, "response", G_CALLBACK(gtk_widget_destroy), nullptr);
+                gtk_widget_show(warning);
+                return;
+            }
+            g_autofree gchar *opt_out = g_build_filename(g_get_user_config_dir(),
+                "terminal9", "multiline-paste-confirmation-off", nullptr);
+            if (policy == PastePolicy::Confirm && !g_file_test(opt_out, G_FILE_TEST_IS_REGULAR)) {
+                GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(gtk_widget_get_toplevel(t)),
+                    GtkDialogFlags(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+                    GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "Paste text containing line breaks?");
+                gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg),
+                    "Some shells may run commands immediately. Only paste text you trust.");
+                gtk_dialog_add_buttons(GTK_DIALOG(dlg), "_Cancel", GTK_RESPONSE_CANCEL,
+                                       "_Paste", GTK_RESPONSE_ACCEPT, nullptr);
+                gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_CANCEL);
+                gtk_window_set_title(GTK_WINDOW(dlg), "Confirm paste");
+                g_object_ref_sink(dlg);
+                gint response = gtk_dialog_run(GTK_DIALOG(dlg));
+                gtk_widget_destroy(dlg);
+                g_object_unref(dlg);
+                if (response != GTK_RESPONSE_ACCEPT || !gtk_widget_get_realized(t)) return;
+            }
+            vte_terminal_paste_text(VTE_TERMINAL(t), text);
+        }, target);
+}
+
 // primary click: clear our highlight, and if the click lands on a real
 // character of the cursor's row, move the shell cursor there by feeding
 // readline arrow keys; blank cells, the prompt and other rows do nothing
 static gboolean on_term_click(GtkWidget *t, GdkEventButton *ev, gpointer leaf_p)
 {
+    if (ev->button == GDK_BUTTON_MIDDLE) {
+        if (ev->type == GDK_BUTTON_PRESS) {
+            gboolean enabled = FALSE;
+            g_object_get(gtk_widget_get_settings(t), "gtk-enable-primary-paste", &enabled, nullptr);
+            if (enabled) request_paste(t, GDK_SELECTION_PRIMARY);
+        }
+        return TRUE;
+    }
     Sel *s = sel_for(GTK_WIDGET(leaf_p));
     // Opening the context menu must not discard the text it is about to copy.
     if (ev->button != 1)
@@ -517,10 +593,7 @@ static gchar *file_drop_text(gchar **uris)
             g_ascii_strcasecmp(host, g_get_host_name()) != 0) ||
             !g_utf8_validate(path, -1, nullptr))
             continue;
-        bool control = false;
-        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(path); *p; ++p)
-            control |= *p < 0x20 || *p == 0x7f;
-        if (control)
+        if (strchr(path, '\t') || paste_policy(path) != PastePolicy::Allow)
             continue;
         g_autofree gchar *quoted = g_shell_quote(path);
         g_string_append(text, quoted);
@@ -533,8 +606,10 @@ static gboolean on_file_drop(GtkWidget *term, GdkDragContext *context,
                              gint, gint, guint time, gpointer)
 {
     GdkAtom target = gtk_drag_dest_find_target(term, context, nullptr);
-    if (target == GDK_NONE)
-        return FALSE;
+    if (target == GDK_NONE) {
+        gtk_drag_finish(context, FALSE, FALSE, time);
+        return TRUE;
+    }
     gtk_drag_get_data(term, context, target, time);
     return TRUE;
 }
@@ -544,6 +619,7 @@ static void on_file_drop_received(GtkWidget *term, GdkDragContext *context,
                                  guint, guint time, gpointer leaf_p)
 {
     g_auto(GStrv) uris = gtk_selection_data_get_uris(data);
+    g_signal_stop_emission_by_name(term, "drag-data-received");
     g_autofree gchar *text = file_drop_text(uris);
     bool accepted = text && *text;
     if (accepted) {
@@ -593,6 +669,12 @@ static gboolean on_term_key_press(GtkWidget *term, GdkEventKey *ev, gpointer lea
     GdkModifierType mods = static_cast<GdkModifierType>(
         ev->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_MOD1_MASK));
 
+    if ((mods == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) &&
+         gdk_keyval_to_upper(ev->keyval) == GDK_KEY_V) ||
+        (mods == GDK_SHIFT_MASK && (ev->keyval == GDK_KEY_Insert || ev->keyval == GDK_KEY_KP_Insert))) {
+        request_paste(term, GDK_SELECTION_CLIPBOARD);
+        return TRUE;
+    }
     // Ctrl+Shift+B closes this window's descendant terminal9 windows
     if (mods == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) && ev->keyval == GDK_KEY_B) {
         close_child_windows();
@@ -653,20 +735,6 @@ static void on_child_exited(VteTerminal * /*term*/, gint status, gpointer leaf_w
         close_leaf(leaf);
 }
 
-static void on_window_title(VteTerminal *term, GtkWidget *leaf)
-{
-    const gchar *t = vte_terminal_get_window_title(term);
-    GtkWidget *page = gtk_widget_get_ancestor(leaf, GTK_TYPE_BOX);
-    if (!page)
-        return;
-    GtkWidget *label = GTK_WIDGET(g_object_get_data(G_OBJECT(page), "tab-label"));
-    if (label)
-        gtk_label_set_text(GTK_LABEL(label), t && *t ? t : "terminal9");
-    GtkWidget *pt = GTK_WIDGET(g_object_get_data(G_OBJECT(leaf), "pane-title"));
-    if (pt)
-        gtk_label_set_text(GTK_LABEL(pt), t && *t ? t : "");
-}
-
 // runs in the forked child before exec: undo the SIGHUP ignore that
 // terminal9 sets for itself so spawned shells behave normally (Ctrl+C works,
 // hangup still kills the shell when its window closes)
@@ -701,12 +769,18 @@ static void on_shell_spawned(VteTerminal *, GPid, GError *error, gpointer)
                    static_cast<long>(getpid()), error->message);
 }
 
-static GtkWidget *spawn_term()
+static GtkWidget *spawn_term(bool sandbox, const char *endpoint)
 {
     GtkWidget *term = vte_terminal_new();
     VteTerminal *vte = VTE_TERMINAL(term);
 
     vte_terminal_set_scrollback_lines(vte, SCROLLBACK_LINES);
+    vte_terminal_set_allow_hyperlink(vte, FALSE);
+    vte_terminal_set_enable_sixel(vte, FALSE);
+    g_signal_connect(term, "paste-clipboard", G_CALLBACK(+[](GtkWidget *t, gpointer) {
+        g_signal_stop_emission_by_name(t, "paste-clipboard");
+        request_paste(t, GDK_SELECTION_CLIPBOARD);
+    }), nullptr);
     vte_terminal_set_scroll_on_output(vte, FALSE);
     vte_terminal_set_scroll_on_keystroke(vte, TRUE);
     vte_terminal_set_rewrap_on_resize(vte, TRUE);   // edge-wrap + reflow
@@ -727,15 +801,33 @@ static GtkWidget *spawn_term()
     g_autofree gchar *shell_name = g_path_get_basename(shell);
     g_autofree gchar *startup = g_str_equal(shell_name, "bash") ? bash_startup_path() : nullptr;
     g_autofree gchar *shell_arg = g_strdup(shell);
-    char rc_option[] = "--rcfile";
-    char *argv[] = {shell_arg, startup ? rc_option : nullptr, startup, nullptr};
+    g_autofree gchar *self = g_file_read_link("/proc/self/exe", nullptr);
+    g_autofree gchar *bin = self ? g_path_get_dirname(self) : nullptr;
+    g_autofree gchar *local_launcher = bin ? g_build_filename(bin, "network", "launch.py", nullptr) : nullptr;
+    const char *launcher = local_launcher && g_file_test(local_launcher, G_FILE_TEST_IS_REGULAR)
+        ? local_launcher : "/usr/libexec/terminal9-network/launch";
+    const char *argv[] = {"/usr/bin/python3", "-I", launcher, sandbox ? "--sandbox" : shell_arg,
+                          startup ? "--rcfile" : nullptr, startup, nullptr};
 
     // Stamp the shell so Terminal9 can identify windows spawned from this pane.
     char **envv = g_get_environ();
+    if (endpoint) envv = g_environ_setenv(envv, "TERMINAL9_PANE_SOCKET", endpoint, TRUE);
+    if (startup && self)
+        envv = g_environ_setenv(envv, "TERMINAL9_HISTORY_BIN", self, TRUE);
     envv = g_environ_setenv(envv, "TERM9_OWNER", g_self_id, TRUE);
-    vte_terminal_spawn_async(
+    int lease[2];
+    if (pipe2(lease, O_CLOEXEC) != 0) {
+        vte_terminal_feed(vte, "Cannot create network policy lease; shell not started.\r\n", -1);
+        g_strfreev(envv);
+        return term;
+    }
+    g_signal_connect(term, "destroy", G_CALLBACK(+[](GtkWidget *, gpointer fd) {
+        close(GPOINTER_TO_INT(fd));
+    }), GINT_TO_POINTER(lease[1]));
+    const int child_fd = 3;
+    vte_terminal_spawn_with_fds_async(
         vte, VTE_PTY_DEFAULT, g_get_home_dir(),
-        argv, envv,
+        argv, envv, &lease[0], 1, &child_fd, 1,
         G_SPAWN_DEFAULT,
         reset_child_signals, nullptr, nullptr,
         -1, nullptr, on_shell_spawned, nullptr);
@@ -747,15 +839,21 @@ static GtkWidget *spawn_term()
 // ---------------------------------------------------------------- panes
 
 // a leaf = [header: pane title + close X] over [vte + scrollbar], tagged with "term"
-static GtkWidget *make_leaf()
+static void start_pane_service(GtkWidget *leaf, const char *dir, const char *path);
+static GtkWidget *make_leaf(bool sandbox = false)
 {
-    GtkWidget *term = spawn_term();
+    g_autofree char *dir = g_dir_make_tmp("terminal9-pane-XXXXXX", nullptr);
+    g_autofree char *path = dir ? g_build_filename(dir, "ui", nullptr) : nullptr;
+    GtkWidget *term = spawn_term(sandbox, path);
     GtkWidget *leaf = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
     // slim pane header with close button on the right
     GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_style_context_add_class(gtk_widget_get_style_context(hdr), "panehdr");
-    GtkWidget *title = gtk_label_new("");
+    // Terminal output is untrusted; don't copy program-supplied titles into the UI.
+    GtkWidget *title = gtk_label_new(sandbox ? "terminal9 · sandbox" : "terminal9");
+    g_object_set_data(G_OBJECT(leaf), "title-label", title);
+    g_object_set_data(G_OBJECT(leaf), "sandbox", GINT_TO_POINTER(sandbox));
     gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
     gtk_widget_set_halign(title, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(hdr), title, TRUE, TRUE, 4);
@@ -788,7 +886,6 @@ static GtkWidget *make_leaf()
 
     g_object_set_data(G_OBJECT(leaf), "term", term);
     g_object_set_data(G_OBJECT(leaf), "bgda", bgda);
-    g_object_set_data(G_OBJECT(leaf), "pane-title", title);
     g_signal_connect_after(term, "draw", G_CALLBACK(draw_sel_highlight), leaf);
     g_signal_connect(term, "button-press-event",
                      G_CALLBACK(on_term_click), leaf);
@@ -816,9 +913,9 @@ static GtkWidget *make_leaf()
     *leaf_wp = leaf;
     g_object_add_weak_pointer(G_OBJECT(leaf), (gpointer *)leaf_wp);
     g_signal_connect(term, "child-exited", G_CALLBACK(on_child_exited), leaf_wp);
-    g_signal_connect(term, "window-title-changed", G_CALLBACK(on_window_title), leaf);
     g_signal_connect_swapped(x, "clicked", G_CALLBACK(close_leaf), leaf);
     apply_appearance_to(leaf);
+    if (path) start_pane_service(leaf, dir, path);
     return leaf;
 }
 
@@ -1128,6 +1225,115 @@ static gboolean replace_child(GtkWidget *parent, GtkWidget *child, GtkWidget *re
     return TRUE;
 }
 
+static bool pane_confirm(GtkWidget *leaf, const char *question, const char *detail)
+{
+    GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(gtk_widget_get_toplevel(leaf)),
+        GtkDialogFlags(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT), GTK_MESSAGE_WARNING,
+        GTK_BUTTONS_NONE, "%s", question);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s", detail);
+    gtk_dialog_add_buttons(GTK_DIALOG(dlg), "_Cancel", GTK_RESPONSE_CANCEL, "_Continue", GTK_RESPONSE_OK, nullptr);
+    gtk_window_set_title(GTK_WINDOW(dlg), question);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_CANCEL);
+    g_object_ref_sink(dlg);
+    int result = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg); g_object_unref(dlg);
+    return result == GTK_RESPONSE_OK && gtk_widget_get_realized(leaf);
+}
+
+static const char *pane_action(GtkWidget *leaf, char op)
+{
+    GtkWidget *term = leaf_term(leaf);
+    bool sandbox = g_object_get_data(G_OBJECT(leaf), "sandbox");
+    bool privacy = g_object_get_data(G_OBJECT(leaf), "private");
+    if (op == '?') return privacy ? "Private output: on" : "Private output: off";
+    if (op == 'C') {
+        clear_keyboard_selection(term, sel_for(leaf));
+        vte_terminal_reset(VTE_TERMINAL(term), FALSE, TRUE);
+        return "Screen and scrollback cleared";
+    }
+    if (op == 'P' || op == 'p') {
+        bool on = op == 'P';
+        if (on && !privacy) {
+            auto *adj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(term));
+            if (gtk_adjustment_get_upper(adj)-gtk_adjustment_get_lower(adj) >
+                gtk_adjustment_get_page_size(adj)+0.5 &&
+                !pane_confirm(leaf, "Enable private output?",
+                    "Existing off-screen scrollback will be discarded. The visible screen stays.")) return "Canceled";
+        }
+        vte_terminal_set_scrollback_lines(VTE_TERMINAL(term), on ? 0 : SCROLLBACK_LINES);
+        g_object_set_data(G_OBJECT(leaf), "private", GINT_TO_POINTER(on));
+        auto *label = GTK_LABEL(g_object_get_data(G_OBJECT(leaf),"title-label"));
+        gtk_label_set_text(label, sandbox ? (on ? "terminal9 · sandbox · private" : "terminal9 · sandbox")
+                                          : (on ? "terminal9 · private" : "terminal9"));
+        return on ? "Private output: on" : "Private output: off";
+    }
+    if (op == 'S' && !sandbox &&
+        pane_confirm(leaf, "Replace this pane with a sandbox?",
+            "This closes the current shell and discards its screen. Existing detached jobs are not moved. "
+            "The sandbox starts offline with a temporary workspace; exiting closes the pane.")) {
+        GtkWidget *next = make_leaf(true);
+        if (!replace_child(gtk_widget_get_parent(leaf), leaf, next)) {
+            gtk_widget_destroy(next);
+            return "Could not replace pane";
+        }
+        gtk_widget_destroy(leaf);
+        gtk_widget_grab_focus(leaf_term(next));
+        return "Sandbox started";
+    }
+    return "No change";
+}
+
+struct PaneRequest { GWeakRef leaf; GSocketConnection *conn; GSocketService *service; guint timeout; };
+static void start_pane_service(GtkWidget *leaf, const char *dir, const char *path)
+{
+    GSocketService *svc = g_socket_service_new();
+    g_autoptr(GSocketAddress) addr = g_unix_socket_address_new(path);
+    if (!g_socket_listener_add_address(G_SOCKET_LISTENER(svc), addr, G_SOCKET_TYPE_STREAM,
+                                       G_SOCKET_PROTOCOL_DEFAULT, nullptr, nullptr, nullptr)) {
+        g_object_unref(svc); rmdir(dir); return;
+    }
+    g_object_set_data_full(G_OBJECT(svc),"dir",g_strdup(dir),g_free);
+    g_object_set_data_full(G_OBJECT(svc),"path",g_strdup(path),g_free);
+    g_signal_connect(svc,"incoming",G_CALLBACK(+[](GSocketService *service, GSocketConnection *c,
+                                                    GObject *, gpointer l)->gboolean {
+        auto *req = new PaneRequest;
+        g_weak_ref_init(&req->leaf,l);
+        req->conn = G_SOCKET_CONNECTION(g_object_ref(c));
+        req->service = G_SOCKET_SERVICE(g_object_ref(service));
+        g_socket_service_stop(service); // one bounded request per pane
+        g_autoptr(GCancellable) cancel = g_cancellable_new();
+        req->timeout = g_timeout_add_full(G_PRIORITY_DEFAULT, 2000, +[](gpointer data)->gboolean {
+            g_cancellable_cancel(G_CANCELLABLE(data));
+            return G_SOURCE_CONTINUE;
+        },g_object_ref(cancel),g_object_unref);
+        auto *input = g_io_stream_get_input_stream(G_IO_STREAM(c));
+        g_input_stream_read_bytes_async(input,1,G_PRIORITY_DEFAULT,cancel,
+            +[](GObject *stream,GAsyncResult *result,gpointer data){
+                auto *r=static_cast<PaneRequest*>(data);
+                g_source_remove(r->timeout);
+                g_autoptr(GBytes) b=g_input_stream_read_bytes_finish(G_INPUT_STREAM(stream),result,nullptr);
+                g_autoptr(GtkWidget) leaf=GTK_WIDGET(g_weak_ref_get(&r->leaf));
+                if (leaf && gtk_widget_get_realized(leaf) && b && g_bytes_get_size(b)==1 &&
+                    !g_object_get_data(G_OBJECT(leaf),"pane-busy")) {
+                    g_object_set_data(G_OBJECT(leaf),"pane-busy",GINT_TO_POINTER(1));
+                    auto reply=pane_action(leaf,*static_cast<const char*>(g_bytes_get_data(b,nullptr)));
+                    g_object_set_data(G_OBJECT(leaf),"pane-busy",nullptr);
+                    g_socket_send(g_socket_connection_get_socket(r->conn),reply,strlen(reply),nullptr,nullptr);
+                }
+                if (leaf && gtk_widget_get_realized(leaf)) g_socket_service_start(r->service);
+                g_weak_ref_clear(&r->leaf); g_object_unref(r->conn); g_object_unref(r->service); delete r;
+            },req);
+        return TRUE;
+    }),leaf);
+    g_signal_connect(leaf,"destroy",G_CALLBACK(+[](GtkWidget *,gpointer data){
+        auto *s=G_SOCKET_SERVICE(data);
+        g_socket_service_stop(s); g_socket_listener_close(G_SOCKET_LISTENER(s));
+        unlink(static_cast<const char*>(g_object_get_data(G_OBJECT(s),"path")));
+        rmdir(static_cast<const char*>(g_object_get_data(G_OBJECT(s),"dir")));
+        g_object_unref(s);
+    }),svc);
+}
+
 // split the focused leaf: HORIZONTAL = side by side, VERTICAL = stacked
 static void split_leaf(GtkOrientation orient)
 {
@@ -1295,7 +1501,6 @@ static void new_tab()
     gtk_box_pack_start(GTK_BOX(page), leaf, TRUE, TRUE, 0);
 
     GtkWidget *label = gtk_label_new("terminal9");
-    g_object_set_data(G_OBJECT(page), "tab-label", label);
 
     gint n = gtk_notebook_append_page(GTK_NOTEBOOK(app.notebook), page, label);
     gtk_widget_show_all(page);
@@ -1319,7 +1524,7 @@ static void do_copy()
     if (!copy_sel_to(t, s, GDK_SELECTION_CLIPBOARD))
         vte_terminal_copy_clipboard_format(VTE_TERMINAL(t), VTE_FORMAT_TEXT);
 }
-static void do_paste()      { if (GtkWidget *t = active_term()) vte_terminal_paste_clipboard(VTE_TERMINAL(t)); }
+static void do_paste()      { if (GtkWidget *t = active_term()) request_paste(t, GDK_SELECTION_CLIPBOARD); }
 static void do_select_all() { if (GtkWidget *t = active_term()) vte_terminal_select_all(VTE_TERMINAL(t)); }
 // Ctrl+Shift+N: close every OTHER terminal9 window (separate processes),
 // keeping only the window this key was pressed in
@@ -1633,6 +1838,12 @@ static gboolean on_button_press(GtkWidget * /*w*/, GdkEventButton *ev, gpointer 
     GtkWidget *menu = gtk_menu_new();
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Copy",              G_CALLBACK(do_copy)));
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Paste",             G_CALLBACK(do_paste)));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Toggle Private Output", G_CALLBACK(+[](){
+        if (auto *leaf=focused_leaf()) pane_action(leaf,g_object_get_data(G_OBJECT(leaf),"private")?'p':'P');
+    })));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Clear Screen and Scrollback", G_CALLBACK(+[](){
+        if (auto *leaf=focused_leaf()) pane_action(leaf,'C');
+    })));
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Split Horizontally", G_CALLBACK(split_h)));
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Split Vertically",   G_CALLBACK(split_v)));
@@ -1702,6 +1913,8 @@ static gboolean on_key_press(GtkWidget * /*w*/, GdkEventKey *ev, gpointer /*d*/)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--history-session"))
+        return history_store::session();
     // detach into the background: running `terminal9` opens a window and
     // immediately returns the caller's prompt. The detached child lives in
     // its own session, so the controlling terminal's signals (SIGHUP when

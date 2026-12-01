@@ -79,6 +79,32 @@ struct Fixture {
     }
 };
 
+static void private_output()
+{
+    Fixture f;
+    g_object_set_data(G_OBJECT(f.leaf),"term",f.term);
+    GtkWidget *label=gtk_label_new("terminal9");
+    gtk_box_pack_start(GTK_BOX(f.leaf),label,FALSE,FALSE,0);
+    g_object_set_data(G_OBJECT(f.leaf),"title-label",label);
+    g_assert_cmpstr(pane_action(f.leaf,'P'),==,"Private output: on");
+    g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(label)),"private"));
+    auto *adj=gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(f.term));
+    std::string lines;
+    for(int i=0;i<200;i++) lines+="private-test\r\n";
+    f.feed(lines.c_str());
+    g_assert_cmpfloat(gtk_adjustment_get_upper(adj)-gtk_adjustment_get_lower(adj),<=,
+                      gtk_adjustment_get_page_size(adj)+1);
+    pane_action(f.leaf,'p');
+    f.feed(lines.c_str());
+    g_assert_cmpfloat(gtk_adjustment_get_upper(adj)-gtk_adjustment_get_lower(adj),>,
+                      gtk_adjustment_get_page_size(adj)+50);
+    pane_action(f.leaf,'C'); Fixture::pump();
+    g_autofree char *visible=vte_terminal_get_text(f.vte,nullptr,nullptr,nullptr);
+    g_assert_null(strstr(visible,"private-test"));
+    g_assert_cmpfloat(gtk_adjustment_get_upper(adj)-gtk_adjustment_get_lower(adj),<=,
+                      gtk_adjustment_get_page_size(adj)+1);
+}
+
 static void horizontal()
 {
     Fixture f;
@@ -184,6 +210,8 @@ static void drop_paths()
         const_cast<gchar *>("https://example.com/no"),
         const_cast<gchar *>("file://remote.invalid/tmp/no"),
         const_cast<gchar *>("file:///tmp/no%0Acommand"),
+        const_cast<gchar *>("file:///tmp/no%C2%9Bcontrol"),
+        const_cast<gchar *>("file:///tmp/no%E2%80%AEoverride"),
         nullptr
     };
     g_autofree gchar *text = file_drop_text(uris);
@@ -197,6 +225,17 @@ static void drop_paths()
     g_assert_cmpint(text[strlen(text) - 1], ==, ' ');
     g_autofree gchar *empty = file_drop_text(nullptr);
     g_assert_cmpstr(empty, ==, "");
+}
+
+static void clipboard_policy()
+{
+    for (auto text : {"plain shell input", "tab\there", "café 界", "العربية", "👩‍💻"})
+        g_assert_true(paste_policy(text) == PastePolicy::Allow);
+    for (auto text : {"one\ntwo", "trailing\n", "line\u2028break", "line\u2029break"})
+        g_assert_true(paste_policy(text) == PastePolicy::Confirm);
+    for (auto text : {"text\033", "\ntext\033", "text\007", "text\r", "text\177",
+                      "text\u009b", "text\u202e", "\xff"})
+        g_assert_true(paste_policy(text) == PastePolicy::Reject);
 }
 
 static void appearance_restart()
@@ -288,6 +327,8 @@ int main(int argc, char **argv)
     g_test_add_func("/selection/unicode-and-wrap", unicode_and_wrap);
     g_test_add_func("/selection/scrollback", scrollback);
     g_test_add_func("/drop/paths", drop_paths);
+    g_test_add_func("/clipboard/policy", clipboard_policy);
+    g_test_add_func("/privacy/scrollback-and-clear", private_output);
     g_test_add_func("/appearance/restart", appearance_restart);
     return g_test_run();
 }

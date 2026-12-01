@@ -1,0 +1,13 @@
+[Unit]
+Description=Terminal9 per-pane network broker socket
+
+[Socket]
+ListenSequentialPacket=/run/terminal9-network/control
+Accept=yes
+SocketMode=0666
+DirectoryMode=0755
+MaxConnections=64
+MaxConnectionsPerSource=16
+
+[Install]
+WantedBy=sockets.target

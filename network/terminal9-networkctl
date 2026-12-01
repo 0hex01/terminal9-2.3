@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -I
+import os
+import socket
+import struct
+import subprocess
+import sys
+
+if len(sys.argv) != 2 or sys.argv[1] not in ("disable", "enable", "status"):
+    sys.exit("Usage: terminal9-networkctl {disable|enable|status}")
+action = sys.argv[1]
+path = f"/run/terminal9-network/mode-{os.stat('/proc/self/ns/net').st_ino}"
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+    try:
+        s.settimeout(5)
+        s.connect(path)
+    except OSError:
+        sys.exit("No active Terminal9 broker for this pane.")
+    if struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != 0:
+        sys.exit("Untrusted Terminal9 broker.")
+    if action != "status" and os.geteuid() != 0:
+        s.close()
+        cmd = ["/usr/local/bin/terminal9-networkctl", action]
+        env = dict(os.environ, SUDO_ASKPASS="/usr/libexec/terminal9-network/askpass")
+        # The same privileged command with empty stdin is only an auth probe.
+        if subprocess.run(["/usr/bin/sudo","-kn","--",*cmd],stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0:
+            sys.exit("Passwordless authorization refused; approval mode unchanged.")
+        sys.exit(subprocess.run(["/usr/bin/sudo","-A","-k","-p",f"Terminal9: {action} network approval for this pane (sudo password): ","--",*cmd],
+                                input=b"confirm\n",env=env).returncode)
+    if action != "status" and os.environ.get("SUDO_USER") and not sys.stdin.isatty():
+        if sys.stdin.buffer.readline(16) != b"confirm\n":
+            sys.exit(0)
+    s.send(action.encode("ascii"))
+    result = s.recv(32)
+    if result not in (b"enabled", b"disabled"):
+        sys.exit("The broker did not confirm a mode change.")
+    print(f"Network approval {result.decode()} for this pane only.")

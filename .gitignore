@@ -4,6 +4,8 @@
 /pkg/usr/share/terminal9/
 /tests/selection
 /tests/artifacts/
+/network/enter
+__pycache__/
 /terminal9_*.deb
 !/terminal9_2.1_amd64.deb
 !/terminal9_2.2_amd64.deb

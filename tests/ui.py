@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import signal
 from pathlib import Path
 import shlex
 import subprocess
@@ -87,9 +88,10 @@ def pixel(pix, x, y):
 def terminal_origin(wid):
     pix = capture(wid, "before-selection.png")
     # The empty terminal background starts below the title, menu, and pane header.
-    top = next(y for y in range(20, pix.get_height() - 30)
-               if pixel(pix, pix.get_width() // 2, y) == (0, 0, 0))
-    left = next(x for x in range(pix.get_width()) if pixel(pix, x, top) == (0, 0, 0))
+    # Scan from inside the pane; the compositor may also draw a black outer shadow.
+    cx, cy = pix.get_width() // 2, pix.get_height() // 2
+    top = 1 + next(y for y in range(cy, 0, -1) if pixel(pix, cx, y) != (0, 0, 0))
+    left = 1 + next(x for x in range(cx, 0, -1) if pixel(pix, x, cy) != (0, 0, 0))
     win = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(wid))
     return *win.get_origin()[1:], left, top
 
@@ -144,10 +146,11 @@ class FileSource:
         settle()
 
 
-def run(binary, selection_only, rollup_only=False):
+def run(binary, selection_only, rollup_only=False, paste_only=False):
     old = windows()
     previous = xd("getactivewindow", check=False)
     wid = None
+    process = None
     source = None
     with tempfile.TemporaryDirectory(prefix="terminal9-ui-") as directory:
         home = Path(directory)
@@ -155,16 +158,110 @@ def run(binary, selection_only, rollup_only=False):
             "PS1='T9> '\nHISTFILE=/dev/null\n"
             "PROMPT_COMMAND=': > \"$HOME/ready\"'\n", encoding="utf-8",
         )
-        env = dict(os.environ, HOME=str(home), SHELL="/bin/bash")
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                   SHELL="/bin/bash", TERM="xterm-256color")
         try:
             subprocess.run([str(binary)], env=env, check=True)
             wid = wait(lambda: next(iter(windows() - old), None), "no terminal window")
+            pid = int(xd("getwindowpid", wid))
+            assert Path(f"/proc/{pid}/exe").resolve() == binary.resolve()
+            process = os.pidfd_open(pid)
             xd("windowsize", "--sync", wid, 900, 550)
             xd("windowmove", "--sync", wid, 650, 100)
             xd("windowactivate", "--sync", wid)
             wait(lambda: (home / "ready").exists(), "Bash did not initialize")
             settle()
             clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            xd("windowactivate", "--sync", wid)
+            xd("mousemove", "--window", wid, 250, 220)
+            xd("click", 1)
+            settle()
+            clip.set_text('printf pasted > "$HOME/paste"\nprintf block >> "$HOME/paste"', -1)
+            keys("ctrl+shift+v")
+            def dialog(title):
+                return xd("search", "--all", "--onlyvisible", "--pid", xd("getwindowpid", wid),
+                          "--name", "^" + title + "$", check=False)
+            confirm = wait(lambda: dialog("Confirm paste"), "multiline paste was not gated")
+            xd("windowactivate", "--sync", confirm)
+            keys("Return")  # Cancel is the default.
+            wait(lambda: not dialog("Confirm paste"), "default action did not cancel")
+            xd("windowactivate", "--sync", wid)
+            keys("Return")
+            assert not (home / "paste").exists(), "canceled text reached Bash"
+            clip.set_text("plain\x1btext", -1)
+            keys("shift+Insert")
+            blocked = wait(lambda: dialog("Paste blocked"), "control character paste was not rejected")
+            xd("windowactivate", "--sync", blocked)
+            keys("Return")
+            wait(lambda: not dialog("Paste blocked"), "warning did not close")
+            xd("windowactivate", "--sync", wid)
+            if Gtk.Settings.get_default().get_property("gtk-enable-primary-paste"):
+                primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
+                primary.set_text("plain\x1btext", -1)
+                xd("mousemove", "--window", wid, 250, 220)
+                xd("click", 2)
+                blocked = wait(lambda: dialog("Paste blocked"), "unsafe middle-click paste was not rejected")
+                xd("windowactivate", "--sync", blocked)
+                keys("Return")
+                wait(lambda: not dialog("Paste blocked"), "primary warning did not close")
+                xd("windowactivate", "--sync", wid)
+            clip.set_text('printf "safe\ttab" > "$HOME/single"', -1)
+            keys("ctrl+shift+v")
+            assert not (home / "single").exists(), "single-line paste submitted itself"
+            keys("Return")
+            wait(lambda: (home / "single").exists(), "single-line paste failed")
+            clip.set_text('printf pasted > "$HOME/paste"\nprintf block >> "$HOME/paste"', -1)
+            keys("ctrl+shift+v")
+            confirm = wait(lambda: dialog("Confirm paste"), "missing paste confirmation")
+            xd("windowactivate", "--sync", confirm)
+            win = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(confirm))
+            xd("mousemove", "--window", confirm, win.get_width() * 3 // 4, win.get_height() - 20)
+            xd("click", 1)
+            wait(lambda: not dialog("Confirm paste"), "Paste button did not accept the dialog")
+            xd("windowactivate", "--sync", wid)
+            pasted = home / "paste"
+            assert not pasted.exists(), "paste executed before Enter"
+            keys("Return")
+            wait(pasted.exists, "Enter did not submit multiline paste")
+            assert pasted.read_text() == "pastedblock"
+            ctl = ROOT / "shell/9paste"
+            subprocess.run([ctl, "off"], env=env, check=True)
+            clip.set_text('printf a > "$HOME/unverified"\nprintf b >> "$HOME/unverified"', -1)
+            keys("ctrl+shift+v")
+            settle()
+            assert not dialog("Confirm paste")
+            keys("Return")
+            wait(lambda: (home / "unverified").read_text() == "ab" if
+                 (home / "unverified").exists() else False, "opted-out paste failed")
+            before = windows()
+            (home / "ready").unlink(missing_ok=True)
+            subprocess.run([str(binary)], env=env, check=True)
+            other = wait(lambda: next(iter(windows() - before), None), "no second instance")
+            other_process = os.pidfd_open(int(xd("getwindowpid", other)))
+            try:
+                wait(lambda: (home / "ready").exists(), "second shell did not start")
+                xd("windowactivate", "--sync", other)
+                clip.set_text('printf a > "$HOME/second"\nprintf b >> "$HOME/second"', -1)
+                keys("ctrl+shift+v")
+                settle()
+                keys("Return")
+                wait(lambda: (home / "second").exists() and (home / "second").read_text() == "ab",
+                     "new instance did not retain multiline opt-out")
+            finally:
+                signal.pidfd_send_signal(other_process, signal.SIGTERM)
+                os.close(other_process)
+            xd("windowactivate", "--sync", wid)
+            subprocess.run([ctl, "on"], env=env, check=True)
+            keys("ctrl+shift+v")
+            confirm = wait(lambda: dialog("Confirm paste"), "confirmation was not restored")
+            xd("windowactivate", "--sync", confirm)
+            keys("Escape")
+            wait(lambda: not dialog("Confirm paste"), "confirmation did not close")
+            xd("windowactivate", "--sync", wid)
+            print("PASS: tab paste, hidden-control block, multiline consent, opt-out in two instances and re-enable")
+            if paste_only:
+                return
+
             def size():
                 fields = dict(line.split("=", 1) for line in
                               xd("getwindowgeometry", "--shell", wid).splitlines())
@@ -205,10 +302,12 @@ def run(binary, selection_only, rollup_only=False):
             print("PASS: maximized roll-up and restore")
             if rollup_only:
                 return
+            # Some WMs restore the size but move the window when unmaximizing.
+            xd("windowmove", wid, 650, 100)
+            settle()
             type_text("printf %s > \"$HOME/edit\" abcdef")
             win = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(wid))
-            _, wx, wy = win.get_origin()
-            xd("mousemove", "--sync", wx + 10, wy + win.get_height() - 30)
+            xd("mousemove", "--window", wid, win.get_width() // 2, win.get_height() - 60)
             xd("click", 1)
             keys("shift+Left", "shift+Left", "shift+Left", "shift+Right")
             keys("ctrl+shift+c")
@@ -227,14 +326,7 @@ def run(binary, selection_only, rollup_only=False):
             keys("Return")
             wait(result.exists, "Enter did not execute the completed if block")
             assert result.read_text() == "continued"
-            clip.set_text('printf pasted > "$HOME/paste"\nprintf block >> "$HOME/paste"', -1)
-            keys("ctrl+shift+v")
-            pasted = home / "paste"
-            assert not pasted.exists(), "paste executed before Enter"
-            keys("Return")
-            wait(pasted.exists, "Enter did not submit multiline paste")
-            assert pasted.read_text() == "pastedblock"
-            print("PASS: Enter continues incomplete syntax and submits multiline commands")
+            print("PASS: Enter continues incomplete syntax")
             type_text("printf '\\033[2J\\033[Habcdef\\r\\n'; : > \"$HOME/rendered\"")
             keys("Return")
             wait(lambda: (home / "rendered").exists(), "test output did not render")
@@ -330,8 +422,12 @@ def run(binary, selection_only, rollup_only=False):
         finally:
             if source:
                 source.window.destroy()
-            if wid:
-                xd("key", "--window", wid, "ctrl+shift+q", check=False)
+            if process is not None:
+                try:
+                    signal.pidfd_send_signal(process, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                os.close(process)
             if previous:
                 xd("windowactivate", previous, check=False)
             settle()
@@ -342,5 +438,6 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=ROOT / "terminal9")
     parser.add_argument("--selection-only", action="store_true")
     parser.add_argument("--rollup-only", action="store_true")
+    parser.add_argument("--paste-only", action="store_true")
     args = parser.parse_args()
-    run(args.binary, args.selection_only, args.rollup_only)
+    run(args.binary, args.selection_only, args.rollup_only, args.paste_only)

@@ -1,0 +1,15 @@
+[Unit]
+Description=Terminal9 isolated network for one pane
+
+[Service]
+ExecStart=/usr/libexec/terminal9-network/broker
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+KillMode=control-group
+UMask=0077
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/run/terminal9-network
+NoNewPrivileges=yes

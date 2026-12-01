@@ -1,0 +1,24 @@
+#!/usr/bin/python3 -I
+import os
+import socket
+import sys
+
+commands = {"9private": {"on": b"P", "off": b"p", "status": b"?"},
+            "9clear": {"": b"C"}, "9sandbox": {"": b"S"},
+            "9sandbox-net": {k: ("net-"+k).encode() for k in ("on", "off", "status")}}
+name = os.path.basename(sys.argv[0])
+args = commands[name]
+action = sys.argv[1] if len(sys.argv) == 2 else ""
+if len(sys.argv) > 2 or action not in args:
+    sys.exit("Usage: " + name + " " + "|".join(args))
+net = name == "9sandbox-net"
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET if net else socket.SOCK_STREAM) as sock:
+        sock.connect("/run/net" if net else os.environ["TERMINAL9_PANE_SOCKET"])
+        sock.sendall(args[action])
+        reply = sock.recv(256).decode()
+        if not reply:
+            sys.exit("Pane command did not complete.")
+        print(("Sandbox network: " if net else "") + reply)
+except (OSError, KeyError):
+    sys.exit("This command requires " + ("a sandboxed" if net else "an updated Terminal9") + " pane.")

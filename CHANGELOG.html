@@ -33,17 +33,82 @@ table{width:100%;border-collapse:collapse;background:var(--paper);margin-bottom:
 th,td{padding:.47rem .65rem;text-align:start;vertical-align:top;border-bottom:1px solid var(--line)}
 thead th{color:var(--accent)}
 @media print{nav{display:none}main{padding:0}pre{background:#fff;color:#111;border:1px solid #aaa;white-space:pre-wrap}.suggestion{color:#555}}
-@page{size:A4;margin:16mm}
+@page{size:A4;margin:13mm 14mm}
+@media print{.new-page{break-before:page}tr{break-inside:avoid}td:first-child{white-space:nowrap}}
 @media print{body{background:white;font-size:10pt;line-height:1.3}header{padding-top:6pt}h1{font-size:24pt}.lead{font-size:11pt}section{margin-top:8pt;padding-top:8pt}h3{margin:8pt 0 3pt;break-after:avoid}p,ul{margin-bottom:5pt}li{break-inside:avoid}li+li{margin-top:2pt}}
+@media print{#v23 th,#v23 td{padding:3pt 6pt}#v23 h3{font-size:12pt;margin-top:5pt}#v23 table{margin-bottom:5pt}}
 </style>
 </head>
 <body>
 <main>
 <header>
   <h1>Terminal9 changelog</h1>
-  <p class="lead">Terminal9 2.0 adds Bash history suggestions, keyboard selection, and file drops at the command cursor.</p>
+  <p class="lead">Terminal9 2.3 adds per-pane network approval, encrypted Bash history hardening, signed-helper enforcement controls and paste protection. Earlier releases are listed below.</p>
 </header>
-<section>
+<section id="v23">
+  <h2>2.3 · December 1, 2026</h2>
+  <h3>Shortcut and command reference: <code>9help</code></h3>
+  <p>Type <code>9help</code> in a pane to list Terminal9 keyboard shortcuts, Bash editing keys, network approval commands and Debian package helpers. No password is required.</p>
+  <h3>Fixed: new panes reporting <samp>Network is unreachable</samp></h3>
+  <p>The broker now waits for the pane’s default routes before starting its shell. A gateway that also serves DNS is reached at its real address. Open a new pane to use the fix; existing panes keep their old routes. Destination approval still applies.</p>
+  <h3>New command: <code>terminal9-networkctl</code></h3>
+  <p>Run these commands <strong>inside the pane you want to change</strong>. They control whether traffic needs approval, not whether the pane can connect to the network.</p>
+  <table>
+    <thead><tr><th scope="col">Command</th><th scope="col">Effect in the current pane</th></tr></thead>
+    <tbody>
+      <tr><td><code>terminal9-networkctl status</code></td><td>Reports whether approval is enabled or disabled. No password is required.</td></tr>
+      <tr><td><code>terminal9-networkctl disable</code></td><td>Stops asking for destination approval for this pane and its child processes, including jobs already running. The broker stays on; other panes keep their own rules.</td></tr>
+      <tr><td><code>terminal9-networkctl enable</code></td><td>Requires approval again, with an empty list of allowed destinations. Even a destination approved before the override needs a new decision.</td></tr>
+    </tbody>
+  </table>
+  <p>For a regular user, both mode changes request fresh sudo authentication. Press <kbd>Esc</kbd> at the password dialog to leave the mode unchanged. Closing the pane discards its override; a new pane starts with approval enabled.</p>
+  <h3>What happens when a program connects</h3>
+  <ul>
+    <li>The broker holds the first packets and shows the pane ID, protocol, numeric IP address and, for TCP or UDP, port. Choosing <strong>Approve…</strong> opens a separate sudo password dialog. Decline or press <kbd>Esc</kbd> at either step to keep the destination blocked.</li>
+    <li>Approval applies to that exact destination until the pane closes. A build and its subprocesses can reuse it without prompting again; another pane must ask separately. A DNS lookup can prompt before the connection to the server itself.</li>
+    <li>Unanswered requests expire after 45 seconds. After a decline, retries to that destination are suppressed for five seconds. A client that times out while waiting may need to retry.</li>
+    <li>Each shell gets a private Linux network namespace. The policy covers direct outgoing IP traffic, including pane-local loopback. It does not change the host firewall or govern unrelated apps, Unix-domain sockets or requests made by host services on a program’s behalf.</li>
+  </ul>
+  <h3>Installing and checking the broker</h3>
+  <p>Build with <code>make terminal9 network/enter</code>. The new <code>sudo make install-network</code> target installs the controller, entry helper and systemd units. Activate them with <code>sudo systemctl daemon-reload</code> followed by <code>sudo systemctl enable --now terminal9-network.socket</code>. Use <code>systemctl status terminal9-network.socket</code> for the host service; use <code>terminal9-networkctl status</code> for a pane.</p>
+  <p>If the broker is unavailable, Terminal9 refuses to start an unprotected shell. The older 2.2 installer does not contain the broker. See <a href="NETWORK.md">NETWORK.md</a> for dependencies and troubleshooting.</p>
+</section>
+<section class="new-page">
+  <h2>2.3 · History and terminal input</h2>
+  <h3>Saved history is optional at shell startup</h3>
+  <ul>
+    <li>Authenticate at the interactive Bash prompt to recall saved entries and record new commands. <kbd>Up Arrow</kbd> recalls entries as before; typing a matching prefix shows a suggestion, and <kbd>Right Arrow</kbd> accepts its next character.</li>
+    <li>Press <kbd>Esc</kbd> at the history password prompt, without pressing Enter, for a memory-only session. Commands remain available for recall in that shell but are not saved when the pane closes. Existing saved history is left intact. Set <code>HISTFILE=/dev/null</code> in <code>~/.bashrc</code> to skip the unlock prompt and persistence.</li>
+    <li>Terminal9 saves new entries using AES-256-GCM in <code>$XDG_STATE_HOME/terminal9/history.enc</code> (normally <code>~/.local/state/terminal9/history.enc</code>). Concurrent panes share a file lock and replace the encrypted file atomically. The key is root-only under <code>/var/lib/terminal9/history-keys/</code>, rotates every 90 days by default, and keeps recent retired keys so older vault data remains readable. A missing key or failed integrity check does not trigger a plaintext fallback.</li>
+    <li>After authentication, Terminal9 can also read your existing Bash history as your user. It does not encrypt, delete or change permissions on the original <code>~/.bash_history</code>. Other programs’ access to that file is unchanged.</li>
+    <li>Commands that look like secrets (for example token, password, API-key or bearer-auth patterns) still run, but are not persisted to encrypted history. Terminal9 prints a warning when it skips saving one.</li>
+  </ul>
+  <h3>Signed privileged-helper enforcement controls</h3>
+  <p>History unlock now verifies the installed helper hash against a packaged manifest before use. This check is enabled by default.</p>
+  <ul>
+    <li><code>9signed-status</code> shows whether enforcement is enabled or disabled.</li>
+    <li><code>9signed-on</code> re-enables enforcement.</li>
+    <li><code>9signed-off</code> disables enforcement after sudo authentication and prints a high-risk warning. Use only for short-lived recovery.</li>
+  </ul>
+  <h3>New command: <code>9paste</code> controls multiline paste confirmation</h3>
+  <p>Single-line text, including tabs, pastes without a prompt. For text with line breaks, <code>9paste off</code> skips confirmation, <code>9paste on</code> restores it (the default), and <code>9paste status</code> shows the setting. Changes apply on the next paste in open windows running this build and persist for your account after restart.</p>
+  <h3>Clipboard and file-drop protections</h3>
+  <ul>
+    <li>Clipboard paste rejects the entire input when it contains an escape character, prohibited control or bidirectional formatting control. Terminal9 does not silently delete bytes and paste a different command. The same policy covers the Paste menu, keyboard shortcuts and middle-click paste.</li>
+    <li><code>9paste off</code> does not turn off hidden-control blocking or change file drops. Dropped local paths are shell-quoted; unsafe paths are skipped.</li>
+    <li>Programs can no longer change pane or tab labels through terminal output. VTE hyperlinks and SIXEL graphics are disabled. Normal colors, cursor movement and full-screen terminal programs remain supported.</li>
+  </ul>
+</section>
+<section id="v22">
+  <h2>2.2 · Window controls and appearance</h2>
+  <p><kbd>F12</kbd> rolls the window up to its title bar without stopping commands. Press it again to restore the panes and keyboard focus. This also works from maximized and full-screen windows.</p>
+  <p>The December 1 update saves text color, background color and transparency, and the background picture across restarts. Open Preferences with <kbd>Ctrl+Shift+P</kbd>. When a picture is active, <strong>No picture</strong> removes it immediately, restores the background color and keeps the picture cleared on the next launch.</p>
+</section>
+<section id="v21">
+  <h2>2.1 · Selection after a screen clear</h2>
+  <p>Fixed keyboard selection after the terminal screen clears. Set <code>TERMINAL9_DEBUG_SELECTION=1</code> when launching Terminal9 to enable selection diagnostics.</p>
+</section>
+<section class="new-page" id="v20">
   <h2>2.0</h2>
   <h3>November 30, 2026 &mdash; Multiline commands</h3>
   <ul>
