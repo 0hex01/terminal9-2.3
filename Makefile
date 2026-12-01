@@ -20,10 +20,14 @@ install: terminal9
 	for name in 9private 9clear 9sandbox 9sandbox-net; do install -Dm755 network/pane-command "$(DESTDIR)$(PREFIX)/bin/$$name"; done
 	install -Dm755 shell/9paste "$(DESTDIR)$(PREFIX)/bin/9paste"
 	install -Dm755 shell/9help "$(DESTDIR)$(PREFIX)/bin/9help"
+	install -Dm755 shell/9signed-on "$(DESTDIR)$(PREFIX)/bin/9signed-on"
+	install -Dm755 shell/9signed-off "$(DESTDIR)$(PREFIX)/bin/9signed-off"
+	install -Dm755 shell/9signed-status "$(DESTDIR)$(PREFIX)/bin/9signed-status"
 	install -Dm755 terminal9 "$(DESTDIR)$(PREFIX)/bin/terminal9"
 	install -Dm644 shell/terminal9.bashrc "$(DESTDIR)$(PREFIX)/share/terminal9/terminal9.bashrc"
 	install -Dm644 shell/history.bash "$(DESTDIR)$(PREFIX)/share/terminal9/history.bash"
 	install -Dm755 network/history-helper "$(DESTDIR)/usr/libexec/terminal9-network/history-helper"
+	cd "$(DESTDIR)/usr/libexec/terminal9-network" && /usr/bin/sha256sum history-helper > manifest.sha256 && chmod 0644 manifest.sha256
 	cp -R shell/blesh "$(DESTDIR)$(PREFIX)/share/terminal9/"
 
 package:
@@ -56,6 +60,7 @@ install-network: network/enter
 	install -m755 -o root -g root network/history-helper network/pane-command /usr/libexec/terminal9-network/
 	for name in broker launch approve askpass; do install -o root -g root -m755 network/$$name.py /usr/libexec/terminal9-network/$$name; done
 	install -o root -g root -m644 network/policy.py /usr/libexec/terminal9-network/
+	cd /usr/libexec/terminal9-network && /usr/bin/sha256sum history-helper > manifest.sha256 && chmod 0644 manifest.sha256
 	install -o root -g root -m755 network/enter /usr/libexec/terminal9-network/enter
 	/usr/sbin/setcap cap_sys_admin=ep /usr/libexec/terminal9-network/enter
 	install -o root -g root -m644 network/terminal9-network.socket network/terminal9-network@.service /etc/systemd/system/

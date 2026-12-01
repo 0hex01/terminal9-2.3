@@ -1,0 +1,41 @@
+#!/usr/bin/python3 -I
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+POLICY_DIR = Path(os.getenv("TERMINAL9_SIGNED_POLICY_DIR", "/var/lib/terminal9/security"))
+MARKER = POLICY_DIR / "unsigned-enforcement.disabled"
+
+
+def refuse_passwordless():
+    probe = subprocess.run(["/usr/bin/sudo", "-kn", "--", sys.argv[0], "--probe"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+    if probe.returncode == 0:
+        sys.exit("Terminal9: passwordless sudo is not accepted for signature policy changes.")
+
+
+def escalate():
+    refuse_passwordless()
+    prompt = "Disable Terminal9 signed-artifact enforcement (sudo password): "
+    cmd = ["/usr/bin/sudo", "-k", "-p", prompt, "--", sys.argv[0], "--root"]
+    sys.exit(subprocess.run(cmd).returncode)
+
+
+def disable():
+    POLICY_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(POLICY_DIR, 0o700)
+    MARKER.write_text(f"disabled {int(time.time())}\n", encoding="utf-8")
+    os.chmod(MARKER, 0o600)
+    print("Terminal9: signed-artifact enforcement disabled.")
+    print("WARNING: privileged helper signature checks are bypassed until re-enabled with 9signed-on.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--probe":
+        sys.exit(0 if os.geteuid() == 0 else 1)
+    if os.geteuid() != 0:
+        escalate()
+    disable()

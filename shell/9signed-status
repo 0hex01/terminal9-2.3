@@ -1,0 +1,6 @@
+#!/usr/bin/python3 -I
+import os
+from pathlib import Path
+
+marker = Path(os.getenv("TERMINAL9_SIGNED_POLICY_DIR", "/var/lib/terminal9/security")) / "unsigned-enforcement.disabled"
+print("disabled" if marker.exists() else "enabled")

@@ -1,0 +1,60 @@
+#!/bin/sh
+cat <<'HELP'
+Terminal9 keyboard shortcuts and commands
+
+Windows and panes
+  Ctrl+Shift+T       Open a tab
+  Ctrl+Alt+N         Open a window
+  Ctrl+Shift+O       Split side by side
+  Ctrl+Shift+E       Split top and bottom
+  Alt+Arrow          Focus next pane (Right/Down) or previous pane (Left/Up)
+  Ctrl+Shift+W       Close current pane or tab
+  Ctrl+Shift+Q       Quit current window
+  Ctrl+Shift+B       Close windows spawned from this window
+  Ctrl+Shift+N       Close all other Terminal9 windows
+  Ctrl+Shift+P       Open Preferences
+  Ctrl+plus / Ctrl+= Zoom in
+  Ctrl+minus         Zoom out
+  Ctrl+0             Reset zoom
+  F11                Toggle fullscreen
+  F12                Roll up to the title bar or restore
+
+Selection and Bash input
+  Shift+Arrow        Extend selection; reverse direction to shrink it
+  Esc                Clear selection or cancel a Terminal9 password prompt
+  Ctrl+Shift+C       Copy selection
+  Ctrl+Shift+V       Paste clipboard (Shift+Insert also works)
+  Middle-click       Paste the primary selection
+  Up / Down Arrow    Browse command history
+  Right Arrow        Accept one suggested history character in Bash
+  Enter              Run complete input; continue editing unfinished syntax
+
+Commands
+  9help              Show this reference
+  9paste off         Skip multiline paste confirmation across Terminal9 instances
+  9paste on          Restore multiline paste confirmation (the default)
+  9paste status      Show the current preference
+  9private on|off|status   Turn private output on/off or check this pane
+  9clear             Clear the visible screen and scrollback in this pane
+  9sandbox           Replace this pane's shell with an offline sandbox
+  9sandbox-net on    Request network access in the sandbox (sudo approval)
+  9sandbox-net off   Immediately block sandbox network traffic again
+  9sandbox-net status   Show off, pending, or on (destination approvals apply)
+  9signed-on         Require helper hash verification before history unlock (default)
+  9signed-off        Disable helper hash verification (sudo; high risk)
+  9signed-status     Show whether signed-artifact enforcement is enabled
+  terminal9          Launch Terminal9
+  exit               Leave the shell and close its pane
+
+Network controls (inside the affected pane, with the broker installed)
+  terminal9-networkctl status    Show approval mode; no password required
+  terminal9-networkctl disable   Stop asking in this pane only; needs sudo
+  terminal9-networkctl enable    Require approval again and clear prior grants;
+                                 needs sudo
+
+Debian package helpers
+  command | wrap     Word-wrap the command's output
+  apt                Format interactive search, show, list and policy output
+  apt-cache          Format interactive search, show, showpkg and policy output
+  dpkg -l / --list   Format interactive package listings
+HELP

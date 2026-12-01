@@ -1,8 +1,8 @@
 Package: terminal9
-Version: 2.2
+Version: 2.3
 Section: x11
 Priority: optional
 Architecture: amd64
-Depends: libvte-2.91-0, libgtk-3-0t64 | libgtk-3-0
+Depends: libvte-2.91-0, libgtk-3-0t64 | libgtk-3-0, libgnutls30t64 | libgnutls30
 Maintainer: 0hex01
 Description: Terminal emulator with word wrap written in C++. Created by 0hex01.
